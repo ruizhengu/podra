@@ -1,0 +1,425 @@
+use std::fmt;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+/// Strongly typed unique identifier for a managed device (emulator, USB phone, or simulator).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct DeviceId(pub String);
+
+impl DeviceId {
+    #[must_use]
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for DeviceId {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for DeviceId {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl From<&str> for DeviceId {
+    fn from(value: &str) -> Self {
+        Self(value.to_owned())
+    }
+}
+
+impl fmt::Display for DeviceId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Strongly typed unique identifier for an active or paused device lease.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct LeaseId(pub String);
+
+impl LeaseId {
+    #[must_use]
+    pub fn generate() -> Self {
+        Self(Uuid::new_v4().to_string())
+    }
+
+    #[must_use]
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for LeaseId {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for LeaseId {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl From<&str> for LeaseId {
+    fn from(value: &str) -> Self {
+        Self(value.to_owned())
+    }
+}
+
+impl fmt::Display for LeaseId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Identity of an AI agent or automation client holding a lease.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AgentIdentity {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
+}
+
+impl AgentIdentity {
+    #[must_use]
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            session_id: None,
+            worktree: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_session_id(mut self, session_id: impl Into<String>) -> Self {
+        self.session_id = Some(session_id.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_worktree(mut self, worktree: impl Into<String>) -> Self {
+        self.worktree = Some(worktree.into());
+        self
+    }
+
+    /// Returns a normalized copy with trimmed metadata and a non-empty fallback name.
+    #[must_use]
+    pub fn normalized(&self) -> Self {
+        let trimmed = self.name.trim();
+        let name = if trimmed.is_empty() {
+            "unknown-agent".to_owned()
+        } else {
+            trimmed.to_owned()
+        };
+        let session_id = self
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let worktree = self
+            .worktree
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        Self {
+            name,
+            session_id,
+            worktree,
+        }
+    }
+}
+
+/// Runtime category of a managed mobile device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceKind {
+    AndroidEmulator,
+    AndroidUsb,
+    IosSimulator,
+}
+
+/// Exclusive ownership state of a device inside `Fleet`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum DeviceState {
+    Idle,
+    AgentBound {
+        lease_id: LeaseId,
+        agent: AgentIdentity,
+        expires_at_ms: u64,
+    },
+    HumanTakeover {
+        paused_lease_id: LeaseId,
+        agent: AgentIdentity,
+        since_ms: u64,
+        expires_at_ms: u64,
+    },
+}
+
+/// Point-in-time read model of a device in the fleet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceSnapshot {
+    pub id: DeviceId,
+    pub kind: DeviceKind,
+    pub name: String,
+    pub serial: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_level: Option<u32>,
+    pub ephemeral: bool,
+    pub state: DeviceState,
+    #[serde(default)]
+    pub snapshots: Vec<String>,
+}
+
+/// Lease receipt returned when an agent acquires or binds a device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Lease {
+    pub id: LeaseId,
+    pub device_id: DeviceId,
+    pub serial: String,
+    pub kind: DeviceKind,
+    pub agent: AgentIdentity,
+    pub ephemeral: bool,
+    pub acquired_at_ms: u64,
+    pub expires_at_ms: u64,
+}
+
+/// Requested device capabilities when acquiring a lease.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DeviceSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<DeviceKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avd_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_level: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_name: Option<String>,
+}
+
+const fn default_ephemeral() -> bool {
+    true
+}
+
+/// Request to acquire either a fresh ephemeral clone or an idle existing device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcquireRequest {
+    pub agent: AgentIdentity,
+    #[serde(default)]
+    pub spec: DeviceSpec,
+    #[serde(default = "default_ephemeral")]
+    pub ephemeral: bool,
+    /// Optional lease duration in milliseconds. Defaults to `FleetConfig::default_lease_ttl`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_ms: Option<u64>,
+}
+
+impl AcquireRequest {
+    #[must_use]
+    pub fn ephemeral(agent: AgentIdentity) -> Self {
+        Self {
+            agent,
+            spec: DeviceSpec::default(),
+            ephemeral: true,
+            ttl_ms: None,
+        }
+    }
+}
+
+/// Caller authorization target for `snapshot` and `exec` operations.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "target", content = "id", rename_all = "snake_case")]
+pub enum Target {
+    Lease(LeaseId),
+    Human(DeviceId),
+}
+
+/// Snapshot management operations.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum SnapshotOp {
+    Save { name: String },
+    Restore { name: String },
+    List,
+}
+
+impl SnapshotOp {
+    #[must_use]
+    pub const fn op_name(&self) -> &'static str {
+        match self {
+            Self::Save { .. } => "snapshot_save",
+            Self::Restore { .. } => "snapshot_restore",
+            Self::List => "snapshot_list",
+        }
+    }
+}
+
+/// Result of a snapshot operation on a device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotInfo {
+    pub device_id: DeviceId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_snapshot: Option<String>,
+    #[serde(default)]
+    pub snapshots: Vec<String>,
+}
+
+/// High-level device operations exposed through the control plane.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum DeviceOp {
+    AppInstall {
+        apk_path: String,
+    },
+    AppClearData {
+        package: String,
+    },
+    OpenDeepLink {
+        uri: String,
+    },
+    SetEnv {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dark_mode: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        font_scale: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        locale: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gps: Option<(f64, f64)>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        network: Option<String>,
+        #[serde(default)]
+        permissions: Vec<String>,
+    },
+    LogsErrors {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        package: Option<String>,
+    },
+    Screenshot,
+    UiTree,
+}
+
+impl DeviceOp {
+    #[must_use]
+    pub const fn op_name(&self) -> &'static str {
+        match self {
+            Self::AppInstall { .. } => "app_install",
+            Self::AppClearData { .. } => "app_clear_data",
+            Self::OpenDeepLink { .. } => "open_deep_link",
+            Self::SetEnv { .. } => "set_env",
+            Self::LogsErrors { .. } => "logs_errors",
+            Self::Screenshot => "screenshot",
+            Self::UiTree => "ui_tree",
+        }
+    }
+}
+
+/// Structured output returned by a device operation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DeviceOpResult {
+    Ok {
+        message: String,
+    },
+    Logs {
+        entries: Vec<String>,
+    },
+    Screenshot {
+        mime_type: String,
+        data_base64: String,
+    },
+    UiTree {
+        xml: String,
+    },
+}
+
+/// Receipt returned when a human pauses an agent and takes over a device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TakeoverTicket {
+    pub device_id: DeviceId,
+    pub paused_lease_id: LeaseId,
+    pub agent: AgentIdentity,
+    pub since_ms: u64,
+}
+
+/// Monotonically sequenced control-plane audit event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetEvent {
+    pub seq: u64,
+    pub timestamp_ms: u64,
+    pub kind: FleetEventKind,
+}
+
+/// Event payload variants emitted by `Fleet`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum FleetEventKind {
+    DeviceAdded {
+        device: DeviceSnapshot,
+    },
+    DeviceRemoved {
+        device_id: DeviceId,
+        reason: String,
+    },
+    LeaseChanged {
+        device_id: DeviceId,
+        state: DeviceState,
+    },
+    TakeoverChanged {
+        device_id: DeviceId,
+        active: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<AgentIdentity>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since_ms: Option<u64>,
+    },
+    AgentActionStarted {
+        device_id: DeviceId,
+        lease_id: LeaseId,
+        agent: AgentIdentity,
+        action: String,
+    },
+    AgentActionFinished {
+        device_id: DeviceId,
+        lease_id: LeaseId,
+        agent: AgentIdentity,
+        action: String,
+        succeeded: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+}
+
+/// Current wall-clock time in Unix epoch milliseconds.
+#[must_use]
+pub fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}

@@ -1,0 +1,392 @@
+use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use async_trait::async_trait;
+
+use crate::backend::{
+    CloneSpec, DeviceBackend, DeviceHandle, DiscoveredDevice, HealthState, SpawnedDevice,
+};
+use crate::config::MemoryProbe;
+use crate::error::PodraError;
+use crate::types::{DeviceId, DeviceKind, DeviceOp, DeviceOpResult, SnapshotInfo, SnapshotOp};
+
+/// Deterministic, mutable [`MemoryProbe`] for tests.
+#[derive(Debug, Clone)]
+pub struct FakeMemoryProbe {
+    available_bytes: Arc<AtomicU64>,
+}
+
+impl FakeMemoryProbe {
+    #[must_use]
+    pub fn new(available_bytes: u64) -> Self {
+        Self {
+            available_bytes: Arc::new(AtomicU64::new(available_bytes)),
+        }
+    }
+
+    pub fn set_available_bytes(&self, bytes: u64) {
+        self.available_bytes.store(bytes, Ordering::SeqCst);
+    }
+
+    pub fn subtract_bytes(&self, delta: u64) {
+        let _ = self
+            .available_bytes
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+                Some(current.saturating_sub(delta))
+            });
+    }
+
+    pub fn add_bytes(&self, delta: u64) {
+        let _ = self
+            .available_bytes
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+                Some(current.saturating_add(delta))
+            });
+    }
+}
+
+impl MemoryProbe for FakeMemoryProbe {
+    fn available_bytes(&self) -> u64 {
+        self.available_bytes.load(Ordering::SeqCst)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct FakeDeviceRecord {
+    handle: DeviceHandle,
+    name: String,
+    api_level: Option<u32>,
+    snapshots: BTreeSet<String>,
+    active_snapshot: Option<String>,
+    discovered: bool,
+}
+
+#[derive(Debug, Default)]
+struct FakeBackendState {
+    devices: HashMap<DeviceId, FakeDeviceRecord>,
+    terminated: Vec<DeviceId>,
+    executed_ops: Vec<(DeviceId, DeviceOp)>,
+    executed_snapshots: Vec<(DeviceId, SnapshotOp)>,
+    next_clone_seq: u64,
+    spawn_delay: Option<Duration>,
+    exec_delay: Option<Duration>,
+    fail_next_spawn: Option<PodraError>,
+    fail_next_exec: Option<PodraError>,
+    memory_probe: Option<(FakeMemoryProbe, u64)>,
+}
+
+/// Deterministic in-memory [`DeviceBackend`] adapter for integration tests across
+/// `podra-core`, `podra-cli`, and `podra-app`.
+#[derive(Debug, Clone, Default)]
+pub struct FakeDeviceBackend {
+    state: Arc<Mutex<FakeBackendState>>,
+}
+
+impl FakeDeviceBackend {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn lock_state(&self) -> MutexGuard<'_, FakeBackendState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Registers a pre-existing physical USB device that `discover()` will report.
+    pub fn add_usb_device(
+        &self,
+        id: impl Into<DeviceId>,
+        name: impl Into<String>,
+        serial: impl Into<String>,
+        api_level: Option<u32>,
+    ) -> DeviceHandle {
+        let id = id.into();
+        let handle = DeviceHandle {
+            id: id.clone(),
+            kind: DeviceKind::AndroidUsb,
+            serial: serial.into(),
+            console_port: None,
+            grpc_port: None,
+        };
+        let mut state = self.lock_state();
+        state.devices.insert(
+            id,
+            FakeDeviceRecord {
+                handle: handle.clone(),
+                name: name.into(),
+                api_level,
+                snapshots: BTreeSet::new(),
+                active_snapshot: None,
+                discovered: true,
+            },
+        );
+        handle
+    }
+
+    /// Registers a pre-existing discovered device (emulator, USB phone, or simulator).
+    pub fn add_discovered_device(&self, device: DiscoveredDevice) -> DeviceHandle {
+        let handle = device.handle;
+        let id = handle.id.clone();
+        let mut state = self.lock_state();
+        state.devices.insert(
+            id,
+            FakeDeviceRecord {
+                handle: handle.clone(),
+                name: device.name,
+                api_level: device.api_level,
+                snapshots: device.snapshots.into_iter().collect(),
+                active_snapshot: None,
+                discovered: true,
+            },
+        );
+        handle
+    }
+
+    /// Links a [`FakeMemoryProbe`] so spawning a clone deducts `per_clone_bytes`
+    /// and terminating a clone restores `per_clone_bytes`.
+    pub fn link_memory_probe(&self, probe: FakeMemoryProbe, per_clone_bytes: u64) {
+        let mut state = self.lock_state();
+        state.memory_probe = Some((probe, per_clone_bytes));
+    }
+
+    pub fn set_spawn_delay(&self, delay: Option<Duration>) {
+        self.lock_state().spawn_delay = delay;
+    }
+
+    pub fn set_exec_delay(&self, delay: Option<Duration>) {
+        self.lock_state().exec_delay = delay;
+    }
+
+    pub fn fail_next_spawn(&self, err: PodraError) {
+        self.lock_state().fail_next_spawn = Some(err);
+    }
+
+    pub fn fail_next_exec(&self, err: PodraError) {
+        self.lock_state().fail_next_exec = Some(err);
+    }
+
+    #[must_use]
+    pub fn terminated_devices(&self) -> Vec<DeviceId> {
+        self.lock_state().terminated.clone()
+    }
+
+    #[must_use]
+    pub fn executed_ops(&self) -> Vec<(DeviceId, DeviceOp)> {
+        self.lock_state().executed_ops.clone()
+    }
+
+    #[must_use]
+    pub fn executed_snapshots(&self) -> Vec<(DeviceId, SnapshotOp)> {
+        self.lock_state().executed_snapshots.clone()
+    }
+
+    #[must_use]
+    pub fn active_device_ids(&self) -> Vec<DeviceId> {
+        self.lock_state().devices.keys().cloned().collect()
+    }
+}
+
+#[async_trait]
+impl DeviceBackend for FakeDeviceBackend {
+    async fn discover(&self) -> Result<Vec<DiscoveredDevice>, PodraError> {
+        let state = self.lock_state();
+        let mut discovered: Vec<DiscoveredDevice> = state
+            .devices
+            .values()
+            .filter(|rec| rec.discovered)
+            .map(|rec| DiscoveredDevice {
+                handle: rec.handle.clone(),
+                name: rec.name.clone(),
+                api_level: rec.api_level,
+                snapshots: rec.snapshots.iter().cloned().collect(),
+            })
+            .collect();
+        discovered.sort_by(|a, b| a.handle.id.cmp(&b.handle.id));
+        Ok(discovered)
+    }
+
+    async fn spawn_clone(&self, spec: CloneSpec) -> Result<SpawnedDevice, PodraError> {
+        let delay = self.lock_state().spawn_delay;
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
+
+        let mut state = self.lock_state();
+        if let Some(err) = state.fail_next_spawn.take() {
+            return Err(err);
+        }
+
+        state.next_clone_seq += 1;
+        let seq = state.next_clone_seq;
+        let id = DeviceId::new(format!("emu-clone-{seq}"));
+        let serial = format!("emulator-{}", spec.console_port);
+        let name = spec
+            .avd_name
+            .unwrap_or_else(|| format!("Pixel_9_API_{}", spec.api_level.unwrap_or(35)));
+        let api_level = Some(spec.api_level.unwrap_or(35));
+
+        let mut snapshots = BTreeSet::new();
+        snapshots.insert("golden".to_owned());
+        if let Some(snap) = spec.snapshot_name.clone() {
+            snapshots.insert(snap);
+        }
+
+        let handle = DeviceHandle {
+            id: id.clone(),
+            kind: DeviceKind::AndroidEmulator,
+            serial,
+            console_port: Some(spec.console_port),
+            grpc_port: Some(spec.grpc_port),
+        };
+
+        let record = FakeDeviceRecord {
+            handle: handle.clone(),
+            name: name.clone(),
+            api_level,
+            snapshots: snapshots.clone(),
+            active_snapshot: spec.snapshot_name.or_else(|| Some("golden".to_owned())),
+            discovered: false,
+        };
+        state.devices.insert(id, record);
+
+        if let Some((probe, bytes)) = &state.memory_probe {
+            probe.subtract_bytes(*bytes);
+        }
+
+        Ok(SpawnedDevice {
+            handle,
+            name,
+            api_level,
+            snapshots: snapshots.into_iter().collect(),
+        })
+    }
+
+    async fn terminate(&self, handle: &DeviceHandle) -> Result<(), PodraError> {
+        let mut state = self.lock_state();
+        if handle.kind == DeviceKind::AndroidUsb {
+            return Err(PodraError::UnsupportedOnPhysicalDevice {
+                operation: "terminate".to_owned(),
+            });
+        }
+        if state.devices.remove(&handle.id).is_some() {
+            state.terminated.push(handle.id.clone());
+            if let Some((probe, bytes)) = &state.memory_probe {
+                probe.add_bytes(*bytes);
+            }
+            Ok(())
+        } else {
+            Err(PodraError::DeviceNotFound {
+                device_id: handle.id.clone(),
+            })
+        }
+    }
+
+    async fn snapshot(
+        &self,
+        handle: &DeviceHandle,
+        op: SnapshotOp,
+    ) -> Result<SnapshotInfo, PodraError> {
+        if handle.kind == DeviceKind::AndroidUsb {
+            return Err(PodraError::UnsupportedOnPhysicalDevice {
+                operation: op.op_name().to_owned(),
+            });
+        }
+
+        let mut state = self.lock_state();
+        state
+            .executed_snapshots
+            .push((handle.id.clone(), op.clone()));
+        let rec = state
+            .devices
+            .get_mut(&handle.id)
+            .ok_or_else(|| PodraError::DeviceNotFound {
+                device_id: handle.id.clone(),
+            })?;
+
+        match op {
+            SnapshotOp::Save { name } => {
+                rec.snapshots.insert(name.clone());
+                rec.active_snapshot = Some(name);
+            }
+            SnapshotOp::Restore { name } => {
+                if !rec.snapshots.contains(&name) {
+                    return Err(PodraError::SnapshotNotFound { name });
+                }
+                rec.active_snapshot = Some(name);
+            }
+            SnapshotOp::List => {}
+        }
+
+        Ok(SnapshotInfo {
+            device_id: handle.id.clone(),
+            active_snapshot: rec.active_snapshot.clone(),
+            snapshots: rec.snapshots.iter().cloned().collect(),
+        })
+    }
+
+    async fn exec(
+        &self,
+        handle: &DeviceHandle,
+        op: DeviceOp,
+    ) -> Result<DeviceOpResult, PodraError> {
+        let delay = self.lock_state().exec_delay;
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
+
+        let mut state = self.lock_state();
+        if let Some(err) = state.fail_next_exec.take() {
+            return Err(err);
+        }
+        if !state.devices.contains_key(&handle.id) {
+            return Err(PodraError::DeviceNotFound {
+                device_id: handle.id.clone(),
+            });
+        }
+        state.executed_ops.push((handle.id.clone(), op.clone()));
+
+        let result = match op {
+            DeviceOp::AppInstall { apk_path } => DeviceOpResult::Ok {
+                message: format!("installed {apk_path}"),
+            },
+            DeviceOp::AppClearData { package } => DeviceOpResult::Ok {
+                message: format!("cleared {package}"),
+            },
+            DeviceOp::OpenDeepLink { uri } => DeviceOpResult::Ok {
+                message: format!("opened {uri}"),
+            },
+            DeviceOp::SetEnv { .. } => DeviceOpResult::Ok {
+                message: "environment updated".to_owned(),
+            },
+            DeviceOp::LogsErrors { package, .. } => DeviceOpResult::Logs {
+                entries: vec![format!(
+                    "E/{}: simulated error entry",
+                    package.unwrap_or_else(|| "System".to_owned())
+                )],
+            },
+            DeviceOp::Screenshot => DeviceOpResult::Screenshot {
+                mime_type: "image/png".to_owned(),
+                data_base64: "iVBORw0KGgo=".to_owned(),
+            },
+            DeviceOp::UiTree => DeviceOpResult::UiTree {
+                xml: "<hierarchy rotation=\"0\"/>".to_owned(),
+            },
+        };
+        Ok(result)
+    }
+
+    async fn health_recover(&self, handle: &DeviceHandle) -> Result<HealthState, PodraError> {
+        let state = self.lock_state();
+        if state.devices.contains_key(&handle.id) {
+            Ok(HealthState::Healthy)
+        } else {
+            Err(PodraError::DeviceNotFound {
+                device_id: handle.id.clone(),
+            })
+        }
+    }
+}

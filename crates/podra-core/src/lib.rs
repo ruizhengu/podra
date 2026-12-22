@@ -1,0 +1,23 @@
+#![deny(clippy::all)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
+pub mod backend;
+pub mod config;
+pub mod daemon;
+pub mod error;
+pub mod fleet;
+pub mod testing;
+pub mod types;
+
+pub use backend::{
+    CloneSpec, DeviceBackend, DeviceHandle, DiscoveredDevice, HealthState, SpawnedDevice,
+};
+pub use config::{FleetConfig, MemoryProbe, SystemMemoryProbe};
+pub use daemon::{DaemonClient, DaemonHandle, DaemonServer};
+pub use error::PodraError;
+pub use fleet::{Fleet, FleetControl};
+pub use types::{
+    AcquireRequest, AgentIdentity, DeviceId, DeviceKind, DeviceOp, DeviceOpResult, DeviceSnapshot,
+    DeviceSpec, DeviceState, FleetEvent, FleetEventKind, Lease, LeaseId, SnapshotInfo, SnapshotOp,
+    TakeoverTicket, Target, now_epoch_ms,
+};

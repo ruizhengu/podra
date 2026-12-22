@@ -1,0 +1,59 @@
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::types::{DeviceId, LeaseId};
+
+/// Typed error surface shared across `Fleet`, `DeviceBackend`, and daemon transport.
+#[derive(Debug, Clone, PartialEq, Eq, Error, Serialize, Deserialize)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum PodraError {
+    #[error("device not found: {device_id}")]
+    DeviceNotFound { device_id: DeviceId },
+
+    #[error("device {device_id} is already leased")]
+    DeviceAlreadyLeased { device_id: DeviceId },
+
+    #[error("device {device_id} is not leased by an agent")]
+    DeviceNotLeased { device_id: DeviceId },
+
+    #[error("device {device_id} is already under human takeover")]
+    AlreadyInHumanTakeover { device_id: DeviceId },
+
+    #[error("device {device_id} is not under human takeover")]
+    NotInHumanTakeover { device_id: DeviceId },
+
+    #[error("invalid or expired lease: {lease_id}")]
+    InvalidLease { lease_id: LeaseId },
+
+    #[error("no available device matching requested specification")]
+    NoAvailableDevice,
+
+    #[error("operation paused by human takeover on device {device_id} since {since_ms}")]
+    PausedByHuman { device_id: DeviceId, since_ms: u64 },
+
+    #[error(
+        "insufficient host memory: available {available_bytes} bytes, required {required_bytes} bytes"
+    )]
+    InsufficientHostMemory {
+        available_bytes: u64,
+        required_bytes: u64,
+    },
+
+    #[error("no free emulator ports available in configured range")]
+    NoAvailablePorts,
+
+    #[error("operation not supported on physical device: {operation}")]
+    UnsupportedOnPhysicalDevice { operation: String },
+
+    #[error("snapshot not found: {name}")]
+    SnapshotNotFound { name: String },
+
+    #[error("backend error: {message}")]
+    Backend { message: String },
+
+    #[error("transport error: {message}")]
+    Transport { message: String },
+
+    #[error("protocol error: {message}")]
+    Protocol { message: String },
+}

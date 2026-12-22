@@ -1,0 +1,124 @@
+use std::path::PathBuf;
+use std::time::Duration;
+
+const GIB: u64 = 1024 * 1024 * 1024;
+
+/// Configuration for the `Fleet` control plane and local daemon transport.
+#[derive(Debug, Clone)]
+pub struct FleetConfig {
+    /// Path to the Unix domain socket used by `podra-daemon`.
+    pub socket_path: PathBuf,
+    /// Minimum available host RAM that must remain free before spawning a new clone.
+    pub host_ram_floor_bytes: u64,
+    /// Estimated RAM reserved for each in-flight or newly spawned emulator clone.
+    pub clone_ram_estimate_bytes: u64,
+    /// Default lease TTL when `AcquireRequest::ttl_ms` is omitted.
+    pub default_lease_ttl: Duration,
+    /// Maximum duration an agent call parks during `HumanTakeover` before returning `PausedByHuman`.
+    pub takeover_wait_timeout: Duration,
+    /// Starting even ADB console port (`5554, 5556, ...`).
+    pub console_port_start: u16,
+    /// Maximum number of concurrent managed emulator port pairs.
+    pub max_emulator_slots: u16,
+    /// Starting emulator gRPC port (`8554, 8556, ...`).
+    pub grpc_port_start: u16,
+    /// Capacity of the `FleetEvent` broadcast channel.
+    pub event_channel_capacity: usize,
+}
+
+impl Default for FleetConfig {
+    fn default() -> Self {
+        let base_dir = dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(".podra");
+        Self {
+            socket_path: base_dir.join("daemon.sock"),
+            host_ram_floor_bytes: 4 * GIB,
+            clone_ram_estimate_bytes: 2 * GIB,
+            default_lease_ttl: Duration::from_secs(30 * 60),
+            takeover_wait_timeout: Duration::from_secs(120),
+            console_port_start: 5554,
+            max_emulator_slots: 16,
+            grpc_port_start: 8554,
+            event_channel_capacity: 256,
+        }
+    }
+}
+
+/// Internal seam for probing currently available host RAM in bytes.
+///
+/// Production code defaults to [`SystemMemoryProbe`]; tests can inject a deterministic probe.
+pub trait MemoryProbe: Send + Sync {
+    /// Returns the estimated currently available host RAM in bytes.
+    fn available_bytes(&self) -> u64;
+}
+
+/// Real host memory probe (Mach `host_statistics64` on macOS, `/proc/meminfo` on Linux).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemMemoryProbe;
+
+impl MemoryProbe for SystemMemoryProbe {
+    fn available_bytes(&self) -> u64 {
+        query_host_available_bytes()
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn query_host_available_bytes() -> u64 {
+    use std::mem::MaybeUninit;
+
+    unsafe extern "C" {
+        fn mach_host_self() -> libc::mach_port_t;
+    }
+
+    // SAFETY: `sysconf(_SC_PAGESIZE)` is thread-safe and has no pointer arguments.
+    let page_size_raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    let page_size = u64::try_from(page_size_raw).unwrap_or(16_384);
+
+    let mut stats = MaybeUninit::<libc::vm_statistics64>::zeroed();
+    let mut count = libc::HOST_VM_INFO64_COUNT;
+
+    // SAFETY: `mach_host_self()` returns the send right for the current host, and
+    // `host_statistics64` writes `count` natural_t words into `stats` matching `HOST_VM_INFO64_COUNT`.
+    let kr = unsafe {
+        libc::host_statistics64(
+            mach_host_self(),
+            libc::HOST_VM_INFO64,
+            stats.as_mut_ptr().cast::<libc::integer_t>(),
+            &mut count,
+        )
+    };
+
+    if kr != libc::KERN_SUCCESS {
+        return 0;
+    }
+
+    // SAFETY: `host_statistics64` succeeded and initialized `stats`.
+    let stats = unsafe { stats.assume_init() };
+    let reclaimable_pages = u64::from(stats.free_count)
+        .saturating_add(u64::from(stats.inactive_count))
+        .saturating_add(u64::from(stats.purgeable_count));
+    reclaimable_pages.saturating_mul(page_size)
+}
+
+#[cfg(target_os = "linux")]
+fn query_host_available_bytes() -> u64 {
+    let Ok(contents) = std::fs::read_to_string("/proc/meminfo") else {
+        return 0;
+    };
+    for line in contents.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            if let Some(kb_str) = rest.split_whitespace().next() {
+                if let Ok(kb) = kb_str.parse::<u64>() {
+                    return kb.saturating_mul(1024);
+                }
+            }
+        }
+    }
+    0
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn query_host_available_bytes() -> u64 {
+    0
+}

@@ -1,0 +1,23 @@
+[package]
+name = "podra-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Native macOS GPUI workstation for Podra"
+
+[[bin]]
+name = "podra-app"
+path = "src/main.rs"
+
+[features]
+# Compile Metal shaders at runtime via Apple's Metal framework by default so builds
+# work without downloading Xcode's separate MetalToolchain component. Pass
+# `--no-default-features` for precompiled `.metallib` release builds.
+default = ["runtime-shaders"]
+runtime-shaders = ["gpui_platform/runtime_shaders"]
+
+[dependencies]
+gpui.workspace = true
+gpui_platform.workspace = true
+podra-core.workspace = true

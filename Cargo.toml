@@ -1,0 +1,28 @@
+[workspace]
+members = [
+    "crates/podra-core",
+    "crates/podra-cli",
+    "crates/podra-app",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/ruizhengu/podra"
+
+[workspace.dependencies]
+podra-core = { path = "crates/podra-core" }
+async-trait = "0.1"
+dirs = "6.0"
+gpui = "0.3.0"
+gpui_platform = "0.3.0"
+libc = "0.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tempfile = "3.27"
+thiserror = "2.0"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tracing = "0.1"
+uuid = { version = "1", features = ["v4", "serde"] }
