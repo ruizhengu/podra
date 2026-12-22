@@ -1,15 +1,22 @@
 use std::collections::HashSet;
+use std::os::unix::net::UnixListener as StdUnixListener;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use podra_core::daemon::protocol::{
+    DaemonRequest, DaemonResponse, DaemonResult, EventStreamFrame, MAX_FRAME_BYTES, read_frame,
+    write_frame,
+};
 use podra_core::testing::{FakeDeviceBackend, FakeMemoryProbe};
 use podra_core::{
     AcquireRequest, AgentIdentity, DaemonClient, DaemonHandle, DaemonServer, DeviceId, DeviceKind,
-    DeviceOp, DeviceOpResult, DeviceState, Fleet, FleetConfig, FleetControl, FleetEvent,
-    FleetEventKind, LeaseId, MemoryProbe, PodraError, SnapshotOp, Target,
+    DeviceOp, DeviceOpResult, DeviceSpec, DeviceState, Fleet, FleetConfig, FleetControl,
+    FleetEvent, FleetEventKind, LeaseId, MemoryProbe, PodraError, SnapshotOp, Target,
 };
 use tempfile::TempDir;
+use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
 use tokio::sync::{broadcast, watch};
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -913,8 +920,11 @@ async fn daemon_cleans_up_stale_socket_and_removes_on_shutdown() {
     let temp_dir = tempfile::tempdir().expect("failed to create tempdir");
     let socket_path = temp_dir.path().join("nested").join("daemon.sock");
     std::fs::create_dir_all(socket_path.parent().expect("parent")).expect("mkdir failed");
-    // Simulate a leftover stale socket file from a crashed daemon.
-    std::fs::write(&socket_path, b"stale").expect("write stale file failed");
+    // Simulate a real leftover stale Unix domain socket from a crashed daemon.
+    {
+        let _stale_listener =
+            StdUnixListener::bind(&socket_path).expect("bind stale listener failed");
+    }
     assert!(socket_path.exists());
 
     let backend = Arc::new(FakeDeviceBackend::new());
@@ -936,6 +946,51 @@ async fn daemon_cleans_up_stale_socket_and_removes_on_shutdown() {
     assert!(
         !socket_path.exists(),
         "socket file should be removed on graceful shutdown"
+    );
+}
+
+#[tokio::test]
+async fn daemon_refuses_to_overwrite_non_socket_file() {
+    let temp_dir = tempfile::tempdir().expect("failed to create tempdir");
+    let regular_file = temp_dir.path().join("important.txt");
+    std::fs::write(&regular_file, b"do not delete").expect("write failed");
+
+    let backend = Arc::new(FakeDeviceBackend::new());
+    let fleet = Arc::new(Fleet::with_memory_probe(
+        backend,
+        FleetConfig::default(),
+        Arc::new(FakeMemoryProbe::new(16 * GIB)),
+    ));
+
+    let err = DaemonServer::bind(regular_file.clone(), fleet)
+        .err()
+        .expect("bind must refuse to overwrite a regular file");
+    assert!(matches!(err, PodraError::Transport { .. }));
+    assert_eq!(
+        std::fs::read(&regular_file).expect("regular file should still exist"),
+        b"do not delete"
+    );
+}
+
+#[tokio::test]
+async fn daemon_drop_without_serve_removes_socket() {
+    let temp_dir = tempfile::tempdir().expect("failed to create tempdir");
+    let socket_path = temp_dir.path().join("unserved.sock");
+
+    let backend = Arc::new(FakeDeviceBackend::new());
+    let fleet = Arc::new(Fleet::with_memory_probe(
+        backend,
+        FleetConfig::default(),
+        Arc::new(FakeMemoryProbe::new(16 * GIB)),
+    ));
+
+    {
+        let _server = DaemonServer::bind(socket_path.clone(), fleet).expect("bind failed");
+        assert!(socket_path.exists());
+    }
+    assert!(
+        !socket_path.exists(),
+        "dropping DaemonServer without serve() should still remove the socket file"
     );
 }
 
@@ -1204,4 +1259,532 @@ fn system_memory_probe_reports_positive_available_ram_on_macos() {
         available > 0,
         "expected macOS host_statistics64 probe to report > 0 available bytes"
     );
+}
+
+#[tokio::test]
+async fn daemon_handles_malformed_and_oversized_frames_without_crashing() {
+    let harness = DaemonHarness::new(16 * GIB);
+
+    // 1. Malformed JSON returns a structured PodraError::Protocol response.
+    {
+        let stream = UnixStream::connect(&harness.socket_path)
+            .await
+            .expect("connect failed");
+        let (read_half, mut write_half) = stream.into_split();
+        write_half
+            .write_all(b"{not-valid-json\n")
+            .await
+            .expect("write failed");
+        write_half.flush().await.expect("flush failed");
+
+        let mut reader = BufReader::new(read_half);
+        let resp = read_frame::<_, DaemonResponse>(&mut reader)
+            .await
+            .expect("read_frame failed")
+            .expect("expected protocol error response");
+        assert!(matches!(
+            resp,
+            DaemonResponse::Err {
+                error: PodraError::Protocol { .. }
+            }
+        ));
+    }
+
+    // 2. Oversized frame (> MAX_FRAME_BYTES) returns PodraError::Protocol without crashing daemon.
+    {
+        let stream = UnixStream::connect(&harness.socket_path)
+            .await
+            .expect("connect failed");
+        let (read_half, mut write_half) = stream.into_split();
+        let oversized = vec![b'a'; MAX_FRAME_BYTES + 16];
+        let _ = write_half.write_all(&oversized).await;
+        let _ = write_half.write_all(b"\n").await;
+        let _ = write_half.flush().await;
+
+        let mut reader = BufReader::new(read_half);
+        let resp = read_frame::<_, DaemonResponse>(&mut reader)
+            .await
+            .expect("read_frame failed")
+            .expect("expected protocol error response for oversized frame");
+        assert!(matches!(
+            resp,
+            DaemonResponse::Err {
+                error: PodraError::Protocol { .. }
+            }
+        ));
+    }
+
+    // 3. Daemon remains completely healthy for normal clients afterward.
+    let devices = harness
+        .client()
+        .list_devices()
+        .await
+        .expect("daemon should remain healthy after malformed/oversized frames");
+    assert!(devices.is_empty());
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn daemon_event_subscription_recovers_from_lagged_stream() {
+    let config = FleetConfig {
+        event_channel_capacity: 16,
+        ..Default::default()
+    };
+    let harness = DaemonHarness::with_config(16 * GIB, config);
+    let client = DaemonClient::new(harness.socket_path.clone()).with_event_channel_capacity(16);
+
+    // Raw socket subscriber that intentionally stops reading so the kernel socket buffer
+    // backpressures the server and forces `broadcast::RecvError::Lagged` on the server side.
+    let raw_stream = UnixStream::connect(&harness.socket_path)
+        .await
+        .expect("raw connect failed");
+    let (raw_read, mut raw_write) = raw_stream.into_split();
+    let mut raw_reader = BufReader::new(raw_read);
+    write_frame(&mut raw_write, &DaemonRequest::Subscribe)
+        .await
+        .expect("raw subscribe write failed");
+    let raw_ack = read_frame::<_, DaemonResponse>(&mut raw_reader)
+        .await
+        .expect("raw ack read failed")
+        .expect("expected raw ack");
+    assert!(matches!(
+        raw_ack,
+        DaemonResponse::Ok {
+            payload: DaemonResult::Subscribed
+        }
+    ));
+
+    let mut rx = client.subscribe().await.expect("subscribe failed");
+    let lease = client
+        .acquire(AcquireRequest::ephemeral(AgentIdentity::new("claude")))
+        .await
+        .expect("acquire failed");
+
+    // Emit a burst large enough to overflow both the 16-slot broadcast channel and the socket buffer.
+    for _ in 0..80 {
+        client
+            .exec(Target::Lease(lease.id.clone()), DeviceOp::Screenshot)
+            .await
+            .expect("exec failed");
+    }
+
+    // Emit a sentinel operation after the burst and verify both subscribers recover and receive it.
+    client
+        .exec(
+            Target::Lease(lease.id.clone()),
+            DeviceOp::OpenDeepLink {
+                uri: "podra://after-lag".to_owned(),
+            },
+        )
+        .await
+        .expect("sentinel exec failed");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let mut saw_raw_lagged = false;
+    let mut saw_raw_sentinel = false;
+    while !saw_raw_sentinel {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out draining raw lagged subscriber (saw_raw_lagged={saw_raw_lagged})"
+        );
+        let frame = tokio::time::timeout(
+            remaining,
+            read_frame::<_, EventStreamFrame>(&mut raw_reader),
+        )
+        .await
+        .expect("timed out reading raw frame")
+        .expect("raw frame error")
+        .expect("raw stream closed early");
+        match frame {
+            EventStreamFrame::Lagged { skipped } if skipped > 0 => {
+                saw_raw_lagged = true;
+            }
+            EventStreamFrame::Lagged { .. } => {}
+            EventStreamFrame::Event { event } => {
+                if matches!(
+                    event.kind,
+                    FleetEventKind::AgentActionFinished { ref action, succeeded: true, .. }
+                    if action == "open_deep_link"
+                ) {
+                    saw_raw_sentinel = true;
+                }
+            }
+        }
+    }
+    assert!(
+        saw_raw_lagged,
+        "expected server to emit EventStreamFrame::Lagged under backpressure"
+    );
+
+    let mut saw_sentinel = false;
+    while !saw_sentinel {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for post-lag event over daemon subscription"
+        );
+        match tokio::time::timeout(remaining, rx.recv()).await {
+            Ok(Ok(ev)) => {
+                if matches!(
+                    ev.kind,
+                    FleetEventKind::AgentActionFinished { ref action, succeeded: true, .. }
+                    if action == "open_deep_link"
+                ) {
+                    saw_sentinel = true;
+                }
+            }
+            Ok(Err(broadcast::error::RecvError::Lagged(_))) => {
+                // Expected on the client's local broadcast channel; keep reading.
+            }
+            Ok(Err(broadcast::error::RecvError::Closed)) => {
+                panic!("subscription channel closed unexpectedly after lag");
+            }
+            Err(_) => panic!("timed out waiting for post-lag event"),
+        }
+    }
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn daemon_shutdown_does_not_hang_with_idle_and_parked_clients() {
+    let config = FleetConfig {
+        takeover_wait_timeout: Duration::from_secs(60),
+        ..Default::default()
+    };
+    let harness = DaemonHarness::with_config(16 * GIB, config);
+    let client = harness.client();
+
+    let lease = client
+        .acquire(AcquireRequest::ephemeral(AgentIdentity::new("claude")))
+        .await
+        .expect("acquire failed");
+    client
+        .pause_for_human(&lease.device_id)
+        .await
+        .expect("pause_for_human failed");
+
+    // 1. Connect an idle raw client that never sends a single byte.
+    let _idle_stream = UnixStream::connect(&harness.socket_path)
+        .await
+        .expect("idle connect failed");
+
+    // 2. Connect an active event subscriber.
+    let _sub_rx = client.subscribe().await.expect("subscribe failed");
+
+    // 3. Park an agent RPC on HumanTakeover (60s timeout).
+    let client_for_parked = Arc::clone(&client);
+    let parked_lease = lease.id.clone();
+    let parked_task = tokio::spawn(async move {
+        client_for_parked
+            .exec(Target::Lease(parked_lease), DeviceOp::Screenshot)
+            .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(!parked_task.is_finished());
+
+    // Graceful shutdown must complete promptly instead of hanging for 60 seconds.
+    tokio::time::timeout(Duration::from_secs(2), harness.shutdown())
+        .await
+        .expect("daemon shutdown hung on idle or parked clients");
+
+    let parked_res = tokio::time::timeout(Duration::from_secs(2), parked_task)
+        .await
+        .expect("parked client task did not unblock after daemon shutdown")
+        .expect("parked task panicked");
+    assert!(matches!(parked_res, Err(PodraError::Transport { .. })));
+}
+
+#[tokio::test]
+async fn ephemeral_release_holds_ports_and_defers_device_removed_until_terminate_completes() {
+    let harness = InProcessHarness::new(16 * GIB);
+    let mut events = harness.fleet.subscribe().await.expect("subscribe failed");
+
+    let lease_a = harness
+        .fleet
+        .acquire(AcquireRequest::ephemeral(AgentIdentity::new("agent-a")))
+        .await
+        .expect("acquire A failed");
+    assert_eq!(lease_a.serial, "emulator-5554");
+
+    // Simulate slow QEMU teardown (80ms).
+    harness
+        .backend
+        .set_terminate_delay(Some(Duration::from_millis(80)));
+
+    let fleet_for_release = Arc::clone(&harness.fleet);
+    let lease_a_id = lease_a.id.clone();
+    let release_task = tokio::spawn(async move { fleet_for_release.release(&lease_a_id).await });
+
+    // Give release time to enter backend.terminate().
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(!release_task.is_finished());
+
+    // Concurrent acquire MUST NOT collide with port 5554 while terminate() is still running!
+    let lease_b = harness
+        .fleet
+        .acquire(AcquireRequest::ephemeral(AgentIdentity::new("agent-b")))
+        .await
+        .expect("acquire B failed");
+    assert_eq!(
+        lease_b.serial, "emulator-5556",
+        "port 5554 must stay reserved until backend.terminate() finishes"
+    );
+
+    release_task
+        .await
+        .expect("release task panicked")
+        .expect("release failed");
+    assert!(
+        harness
+            .backend
+            .terminated_devices()
+            .contains(&lease_a.device_id)
+    );
+
+    // Once terminate() completed, port 5554 is free again for a new clone.
+    let lease_c = harness
+        .fleet
+        .acquire(AcquireRequest::ephemeral(AgentIdentity::new("agent-c")))
+        .await
+        .expect("acquire C failed");
+    assert_eq!(lease_c.serial, "emulator-5554");
+
+    // Verify DeviceRemoved for A was emitted AFTER B was added (i.e. after terminate finished).
+    let collected = collect_events_until(&mut events, Duration::from_secs(2), |evs| {
+        evs.iter().any(|e| {
+            matches!(
+                &e.kind,
+                FleetEventKind::DeviceAdded { device } if device.id == lease_c.device_id
+            )
+        })
+    })
+    .await;
+    assert_strictly_increasing_seq(&collected);
+
+    let b_added = collected
+        .iter()
+        .position(|e| {
+            matches!(
+                &e.kind,
+                FleetEventKind::DeviceAdded { device } if device.id == lease_b.device_id
+            )
+        })
+        .expect("missing DeviceAdded for B");
+    let a_removed = collected
+        .iter()
+        .position(|e| {
+            matches!(
+                &e.kind,
+                FleetEventKind::DeviceRemoved { device_id, .. } if device_id == &lease_a.device_id
+            )
+        })
+        .expect("missing DeviceRemoved for A");
+    assert!(
+        b_added < a_removed,
+        "DeviceRemoved for A must occur after slow terminate finishes, not before"
+    );
+}
+
+#[tokio::test]
+async fn refresh_devices_removes_disconnected_usb_and_wakes_parked_agent() {
+    let config = FleetConfig {
+        takeover_wait_timeout: Duration::from_secs(10),
+        ..Default::default()
+    };
+    let harness = InProcessHarness::with_config(16 * GIB, config);
+    let usb_id = DeviceId::new("usb-pixel-unplug");
+    harness
+        .backend
+        .add_usb_device(usb_id.clone(), "Pixel 9 Pro", "USB-999", Some(35));
+
+    let mut events = harness.fleet.subscribe().await.expect("subscribe failed");
+    let lease = harness
+        .fleet
+        .bind_agent(AgentIdentity::new("claude"), &usb_id)
+        .await
+        .expect("bind_agent failed");
+    harness
+        .fleet
+        .pause_for_human(&usb_id)
+        .await
+        .expect("pause_for_human failed");
+
+    let fleet_for_exec = Arc::clone(&harness.fleet);
+    let lease_id = lease.id.clone();
+    let parked = tokio::spawn(async move {
+        fleet_for_exec
+            .exec(Target::Lease(lease_id), DeviceOp::Screenshot)
+            .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert!(!parked.is_finished());
+
+    // Simulate physical USB cable unplug + backend refresh.
+    assert!(harness.backend.remove_discovered_device(&usb_id));
+    harness
+        .fleet
+        .refresh_devices()
+        .await
+        .expect("refresh_devices failed");
+
+    // Parked agent wakes immediately with InvalidLease instead of waiting 10s.
+    let err = tokio::time::timeout(Duration::from_secs(2), parked)
+        .await
+        .expect("parked agent should wake immediately on USB disconnect")
+        .expect("task panicked")
+        .expect_err("expected InvalidLease");
+    assert_eq!(err, PodraError::InvalidLease { lease_id: lease.id });
+
+    assert!(
+        harness
+            .fleet
+            .list_devices()
+            .await
+            .expect("list_devices failed")
+            .is_empty()
+    );
+
+    let collected = collect_events_until(&mut events, Duration::from_secs(2), |evs| {
+        evs.iter().any(|e| {
+            matches!(
+                &e.kind,
+                FleetEventKind::DeviceRemoved { device_id, reason }
+                if device_id == &usb_id && reason == "disconnected"
+            )
+        })
+    })
+    .await;
+    assert_strictly_increasing_seq(&collected);
+}
+
+#[tokio::test]
+async fn non_ephemeral_acquire_filters_by_snapshot_name() {
+    let harness = InProcessHarness::new(16 * GIB);
+    let emu_id = DeviceId::new("persisted-emu-snaps");
+    harness
+        .backend
+        .add_discovered_device(podra_core::DiscoveredDevice {
+            handle: podra_core::DeviceHandle {
+                id: emu_id.clone(),
+                kind: DeviceKind::AndroidEmulator,
+                serial: "emulator-5554".to_owned(),
+                console_port: Some(5554),
+                grpc_port: Some(8554),
+            },
+            name: "Pixel_9_API_35".to_owned(),
+            api_level: Some(35),
+            snapshots: vec!["golden".to_owned(), "logged_in".to_owned()],
+        });
+
+    let miss = harness
+        .fleet
+        .acquire(AcquireRequest {
+            agent: AgentIdentity::new("claude"),
+            spec: DeviceSpec {
+                kind: Some(DeviceKind::AndroidEmulator),
+                avd_name: None,
+                api_level: None,
+                snapshot_name: Some("missing_snap".to_owned()),
+            },
+            ephemeral: false,
+            ttl_ms: None,
+        })
+        .await
+        .expect_err("expected NoAvailableDevice when snapshot_name is absent");
+    assert_eq!(miss, PodraError::NoAvailableDevice);
+
+    let lease = harness
+        .fleet
+        .acquire(AcquireRequest {
+            agent: AgentIdentity::new("claude"),
+            spec: DeviceSpec {
+                kind: Some(DeviceKind::AndroidEmulator),
+                avd_name: None,
+                api_level: None,
+                snapshot_name: Some("logged_in".to_owned()),
+            },
+            ephemeral: false,
+            ttl_ms: None,
+        })
+        .await
+        .expect("matching snapshot_name should acquire device");
+    assert_eq!(lease.device_id, emu_id);
+}
+
+#[tokio::test]
+async fn concurrent_takeover_resume_exec_stress() {
+    let config = FleetConfig {
+        takeover_wait_timeout: Duration::from_secs(5),
+        event_channel_capacity: 1024,
+        ..Default::default()
+    };
+    let harness = InProcessHarness::with_config(16 * GIB, config);
+    let mut events = harness.fleet.subscribe().await.expect("subscribe failed");
+
+    let lease = harness
+        .fleet
+        .acquire(AcquireRequest::ephemeral(AgentIdentity::new(
+            "stress-agent",
+        )))
+        .await
+        .expect("acquire failed");
+
+    // Repeatedly race pause_for_human / resume_agent against concurrent agent exec calls.
+    let fleet_toggler = Arc::clone(&harness.fleet);
+    let dev_id = lease.device_id.clone();
+    let toggler = tokio::spawn(async move {
+        for _ in 0..25 {
+            if fleet_toggler.pause_for_human(&dev_id).await.is_ok() {
+                tokio::task::yield_now().await;
+                fleet_toggler
+                    .resume_agent(&dev_id)
+                    .await
+                    .expect("resume_agent after pause must succeed");
+            }
+            tokio::task::yield_now().await;
+        }
+    });
+
+    let mut exec_tasks = Vec::new();
+    for i in 0..25 {
+        let fleet = Arc::clone(&harness.fleet);
+        let lease_id = lease.id.clone();
+        exec_tasks.push(tokio::spawn(async move {
+            fleet
+                .exec(
+                    Target::Lease(lease_id),
+                    DeviceOp::AppInstall {
+                        apk_path: format!("/tmp/app-{i}.apk"),
+                    },
+                )
+                .await
+        }));
+    }
+
+    tokio::time::timeout(Duration::from_secs(5), toggler)
+        .await
+        .expect("toggler task deadlocked")
+        .expect("toggler panicked");
+
+    for task in exec_tasks {
+        let res = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("agent exec deadlocked or lost wakeup")
+            .expect("exec task panicked")
+            .expect("agent exec failed unexpectedly");
+        assert!(matches!(res, DeviceOpResult::Ok { .. }));
+    }
+
+    assert_eq!(harness.backend.executed_ops().len(), 25);
+
+    let mut drained = Vec::new();
+    while let Ok(ev) = events.try_recv() {
+        drained.push(ev);
+    }
+    assert_strictly_increasing_seq(&drained);
 }

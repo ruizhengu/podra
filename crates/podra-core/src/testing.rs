@@ -72,6 +72,7 @@ struct FakeBackendState {
     next_clone_seq: u64,
     spawn_delay: Option<Duration>,
     exec_delay: Option<Duration>,
+    terminate_delay: Option<Duration>,
     fail_next_spawn: Option<PodraError>,
     fail_next_exec: Option<PodraError>,
     memory_probe: Option<(FakeMemoryProbe, u64)>,
@@ -146,6 +147,11 @@ impl FakeDeviceBackend {
         handle
     }
 
+    /// Removes a previously added discovered device to simulate USB hot-unplugging.
+    pub fn remove_discovered_device(&self, id: &DeviceId) -> bool {
+        self.lock_state().devices.remove(id).is_some()
+    }
+
     /// Links a [`FakeMemoryProbe`] so spawning a clone deducts `per_clone_bytes`
     /// and terminating a clone restores `per_clone_bytes`.
     pub fn link_memory_probe(&self, probe: FakeMemoryProbe, per_clone_bytes: u64) {
@@ -159,6 +165,10 @@ impl FakeDeviceBackend {
 
     pub fn set_exec_delay(&self, delay: Option<Duration>) {
         self.lock_state().exec_delay = delay;
+    }
+
+    pub fn set_terminate_delay(&self, delay: Option<Duration>) {
+        self.lock_state().terminate_delay = delay;
     }
 
     pub fn fail_next_spawn(&self, err: PodraError) {
@@ -266,6 +276,11 @@ impl DeviceBackend for FakeDeviceBackend {
     }
 
     async fn terminate(&self, handle: &DeviceHandle) -> Result<(), PodraError> {
+        let delay = self.lock_state().terminate_delay;
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
+
         let mut state = self.lock_state();
         if handle.kind == DeviceKind::AndroidUsb {
             return Err(PodraError::UnsupportedOnPhysicalDevice {

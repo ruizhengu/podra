@@ -1,16 +1,21 @@
+use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
-use tokio::io::BufReader;
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{broadcast, watch};
+use tokio::task::JoinSet;
 
 use crate::daemon::protocol::{
     DaemonRequest, DaemonResponse, DaemonResult, EventStreamFrame, read_frame, write_frame,
 };
 use crate::error::PodraError;
 use crate::fleet::FleetControl;
+
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Handle to a running [`DaemonServer`] background task.
 pub struct DaemonHandle {
@@ -39,13 +44,14 @@ pub struct DaemonServer {
     socket_path: PathBuf,
     listener: UnixListener,
     fleet: Arc<dyn FleetControl>,
+    _cleanup: SocketCleanupGuard,
 }
 
 impl DaemonServer {
     /// Binds a Unix domain socket at `socket_path`, removing any stale leftover socket file first.
     ///
     /// Returns [`PodraError::Transport`] if another live daemon is already accepting connections
-    /// on `socket_path`.
+    /// on `socket_path` or if `socket_path` exists and is not a Unix domain socket.
     pub fn bind(socket_path: PathBuf, fleet: Arc<dyn FleetControl>) -> Result<Self, PodraError> {
         if let Some(parent) = socket_path.parent()
             && !parent.as_os_str().is_empty()
@@ -58,7 +64,15 @@ impl DaemonServer {
             })?;
         }
 
-        if std::fs::symlink_metadata(&socket_path).is_ok() {
+        if let Ok(metadata) = std::fs::symlink_metadata(&socket_path) {
+            if !metadata.file_type().is_socket() {
+                return Err(PodraError::Transport {
+                    message: format!(
+                        "refusing to remove non-socket path at {}",
+                        socket_path.display()
+                    ),
+                });
+            }
             if StdUnixStream::connect(&socket_path).is_ok() {
                 return Err(PodraError::Transport {
                     message: format!(
@@ -85,11 +99,15 @@ impl DaemonServer {
                 socket_path.display()
             ),
         })?;
+        let cleanup = SocketCleanupGuard {
+            path: socket_path.clone(),
+        };
 
         Ok(Self {
             socket_path,
             listener,
             fleet,
+            _cleanup: cleanup,
         })
     }
 
@@ -111,13 +129,20 @@ impl DaemonServer {
         }
     }
 
-    /// Runs the accept loop until `shutdown` transitions to `true`, then removes the socket file.
+    /// Runs the accept loop until `shutdown` transitions to `true`, drains active connections,
+    /// and removes the socket file.
     pub async fn serve(self, mut shutdown: watch::Receiver<bool>) -> Result<(), PodraError> {
-        let _cleanup = SocketCleanupGuard {
-            path: self.socket_path.clone(),
-        };
+        let DaemonServer {
+            listener,
+            fleet,
+            _cleanup,
+            ..
+        } = self;
+        let mut connections: JoinSet<()> = JoinSet::new();
 
         loop {
+            while connections.try_join_next().is_some() {}
+
             if *shutdown.borrow() {
                 break;
             }
@@ -129,12 +154,12 @@ impl DaemonServer {
                         break;
                     }
                 }
-                accepted = self.listener.accept() => {
+                accepted = listener.accept() => {
                     match accepted {
                         Ok((stream, _addr)) => {
-                            let fleet = Arc::clone(&self.fleet);
+                            let fleet = Arc::clone(&fleet);
                             let conn_shutdown = shutdown.clone();
-                            tokio::spawn(async move {
+                            connections.spawn(async move {
                                 if let Err(err) = handle_connection(stream, fleet, conn_shutdown).await {
                                     tracing::debug!(error = %err, "daemon client connection ended with error");
                                 }
@@ -148,6 +173,20 @@ impl DaemonServer {
             }
         }
 
+        // Stop accepting new connections before draining active ones.
+        drop(listener);
+
+        let drain_result = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, async {
+            while connections.join_next().await.is_some() {}
+        })
+        .await;
+
+        if drain_result.is_err() {
+            connections.abort_all();
+            while connections.join_next().await.is_some() {}
+        }
+
+        drop(_cleanup);
         Ok(())
     }
 }
@@ -170,6 +209,17 @@ impl Drop for SocketCleanupGuard {
     }
 }
 
+async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
+    if *shutdown.borrow() {
+        return;
+    }
+    while shutdown.changed().await.is_ok() {
+        if *shutdown.borrow() {
+            return;
+        }
+    }
+}
+
 async fn handle_connection(
     stream: UnixStream,
     fleet: Arc<dyn FleetControl>,
@@ -178,7 +228,13 @@ async fn handle_connection(
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
 
-    let request = match read_frame::<_, DaemonRequest>(&mut reader).await {
+    let read_res = tokio::select! {
+        biased;
+        () = wait_for_shutdown(&mut shutdown) => return Ok(()),
+        res = read_frame::<_, DaemonRequest>(&mut reader) => res,
+    };
+
+    let request = match read_res {
         Ok(Some(req)) => req,
         Ok(None) => return Ok(()),
         Err(error @ PodraError::Protocol { .. }) => {
@@ -200,11 +256,22 @@ async fn handle_connection(
                 .await?;
 
                 loop {
+                    if *shutdown.borrow() {
+                        break;
+                    }
                     tokio::select! {
                         biased;
-                        changed = shutdown.changed() => {
-                            if changed.is_err() || *shutdown.borrow() {
-                                break;
+                        () = wait_for_shutdown(&mut shutdown) => {
+                            break;
+                        }
+                        peer = reader.fill_buf() => {
+                            match peer {
+                                Ok([]) | Err(_) => break,
+                                Ok(buf) => {
+                                    // Consume any unexpected trailing bytes so fill_buf does not spin.
+                                    let len = buf.len();
+                                    reader.consume(len);
+                                }
                             }
                         }
                         item = rx.recv() => {
@@ -228,9 +295,13 @@ async fn handle_connection(
         return Ok(());
     }
 
-    let response = match dispatch_request(fleet.as_ref(), request).await {
-        Ok(payload) => DaemonResponse::Ok { payload },
-        Err(error) => DaemonResponse::Err { error },
+    let response = tokio::select! {
+        biased;
+        () = wait_for_shutdown(&mut shutdown) => return Ok(()),
+        res = dispatch_request(fleet.as_ref(), request) => match res {
+            Ok(payload) => DaemonResponse::Ok { payload },
+            Err(error) => DaemonResponse::Err { error },
+        },
     };
     write_frame(&mut write_half, &response).await
 }

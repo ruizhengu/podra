@@ -1,7 +1,8 @@
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use async_trait::async_trait;
-use tokio::io::BufReader;
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::broadcast;
 
@@ -16,6 +17,7 @@ use crate::types::{
 };
 
 const DEFAULT_CLIENT_EVENT_CAPACITY: usize = 256;
+const SUBSCRIBER_LIVENESS_POLL: Duration = Duration::from_millis(250);
 
 /// Unix-domain-socket [`FleetControl`] adapter talking to [`super::DaemonServer`].
 #[derive(Debug, Clone)]
@@ -203,15 +205,45 @@ impl FleetControl for DaemonClient {
         tokio::spawn(async move {
             // Keep write_half alive for the duration of the subscription stream.
             let _keep_write_open = write_half;
-            while let Ok(Some(frame)) = read_frame::<_, EventStreamFrame>(&mut reader).await {
-                match frame {
-                    EventStreamFrame::Event { event } => {
+            loop {
+                if tx.receiver_count() == 0 {
+                    break;
+                }
+                // `fill_buf` is cancel-safe: cancelling it keeps buffered bytes inside `BufReader`.
+                let has_data = tokio::select! {
+                    biased;
+                    () = tokio::time::sleep(SUBSCRIBER_LIVENESS_POLL) => {
+                        continue;
+                    }
+                    buf_res = reader.fill_buf() => match buf_res {
+                        Ok([]) => false,
+                        Ok(_) => true,
+                        Err(err) => {
+                            tracing::debug!(error = %err, "daemon event stream read failed");
+                            false
+                        }
+                    }
+                };
+                if !has_data {
+                    break;
+                }
+
+                match read_frame::<_, EventStreamFrame>(&mut reader).await {
+                    Ok(Some(EventStreamFrame::Event { event })) => {
                         if tx.send(*event).is_err() {
                             break;
                         }
                     }
-                    EventStreamFrame::Lagged { skipped } => {
+                    Ok(Some(EventStreamFrame::Lagged { skipped })) => {
                         tracing::warn!(skipped, "daemon event stream lagged on server");
+                        if tx.receiver_count() == 0 {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(err) => {
+                        tracing::debug!(error = %err, "daemon event stream framing failed");
+                        break;
                     }
                 }
             }

@@ -108,8 +108,9 @@ where
     T: DeserializeOwned,
 {
     let mut buf = Vec::new();
-    let max_with_newline = (MAX_FRAME_BYTES as u64).saturating_add(1);
-    let mut limited = reader.take(max_with_newline);
+    // Allow up to MAX_FRAME_BYTES payload plus optional "\r\n" terminator.
+    let read_limit = (MAX_FRAME_BYTES as u64).saturating_add(2);
+    let mut limited = reader.take(read_limit);
     let bytes_read =
         limited
             .read_until(b'\n', &mut buf)
@@ -122,7 +123,7 @@ where
         return Ok(None);
     }
 
-    if buf.len() > MAX_FRAME_BYTES && !buf.ends_with(b"\n") {
+    if !buf.ends_with(b"\n") && buf.len() > MAX_FRAME_BYTES {
         return Err(PodraError::Protocol {
             message: format!("frame exceeded maximum size of {MAX_FRAME_BYTES} bytes"),
         });
@@ -133,6 +134,12 @@ where
         if buf.ends_with(b"\r") {
             buf.pop();
         }
+    }
+
+    if buf.len() > MAX_FRAME_BYTES {
+        return Err(PodraError::Protocol {
+            message: format!("frame exceeded maximum size of {MAX_FRAME_BYTES} bytes"),
+        });
     }
 
     let parsed = serde_json::from_slice(&buf).map_err(|err| PodraError::Protocol {

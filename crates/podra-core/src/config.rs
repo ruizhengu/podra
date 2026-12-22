@@ -68,7 +68,12 @@ fn query_host_available_bytes() -> u64 {
     use std::mem::MaybeUninit;
 
     unsafe extern "C" {
+        static mach_task_self_: libc::mach_port_t;
         fn mach_host_self() -> libc::mach_port_t;
+        fn mach_port_deallocate(
+            task: libc::mach_port_t,
+            name: libc::mach_port_t,
+        ) -> libc::kern_return_t;
     }
 
     // SAFETY: `sysconf(_SC_PAGESIZE)` is thread-safe and has no pointer arguments.
@@ -78,16 +83,24 @@ fn query_host_available_bytes() -> u64 {
     let mut stats = MaybeUninit::<libc::vm_statistics64>::zeroed();
     let mut count = libc::HOST_VM_INFO64_COUNT;
 
-    // SAFETY: `mach_host_self()` returns the send right for the current host, and
+    // SAFETY: `mach_host_self()` returns a Mach send right for the current host.
+    let host_port = unsafe { mach_host_self() };
+
+    // SAFETY: `host_port` is the host send right returned by `mach_host_self()`, and
     // `host_statistics64` writes `count` natural_t words into `stats` matching `HOST_VM_INFO64_COUNT`.
     let kr = unsafe {
         libc::host_statistics64(
-            mach_host_self(),
+            host_port,
             libc::HOST_VM_INFO64,
             stats.as_mut_ptr().cast::<libc::integer_t>(),
             &mut count,
         )
     };
+
+    // SAFETY: `mach_host_self()` creates a Mach send right that must be deallocated to avoid leaking rights.
+    unsafe {
+        let _ = mach_port_deallocate(mach_task_self_, host_port);
+    }
 
     if kr != libc::KERN_SUCCESS {
         return 0;
@@ -95,9 +108,10 @@ fn query_host_available_bytes() -> u64 {
 
     // SAFETY: `host_statistics64` succeeded and initialized `stats`.
     let stats = unsafe { stats.assume_init() };
-    let reclaimable_pages = u64::from(stats.free_count)
-        .saturating_add(u64::from(stats.inactive_count))
-        .saturating_add(u64::from(stats.purgeable_count));
+    // `purgeable_count` overlaps with active/inactive queues in XNU, so sum only free + inactive
+    // for a conservative available-memory estimate.
+    let reclaimable_pages =
+        u64::from(stats.free_count).saturating_add(u64::from(stats.inactive_count));
     reclaimable_pages.saturating_mul(page_size)
 }
 
