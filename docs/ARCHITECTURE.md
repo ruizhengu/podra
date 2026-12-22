@@ -116,17 +116,19 @@ pub trait FleetControl: Send + Sync {
 ```
 
 **Interface Contract (Invariants, Ordering, Error Modes, Performance)**:
-1. **Single-owner lease invariant**: A device is in exactly one state: `Idle`, `AgentBound { lease_id, agent, expires_at_ms }`, or `HumanTakeover { paused_lease_id, agent, since_ms, expires_at_ms }`.
-2. **Takeover barrier invariant**: When `exec` or `snapshot` arrives with `Target::Lease(lease_id)` while that device is in `HumanTakeover`, `Fleet` **parks** the call on an internal `tokio::sync::Notify` until `resume_agent` fires or `takeover_wait_timeout` elapses (returning `PodraError::PausedByHuman { device_id, since_ms }`). Human operations (`Target::Human(device_id)`) bypass the barrier immediately. Lease TTL countdown pauses while a human is in control and resumes with remaining TTL upon handback.
-3. **Ephemeral cleanup invariant**: Releasing an ephemeral clone, expiring its TTL, or disconnecting the owning agent cleanly terminates the clone via `DeviceBackend::terminate`, releases allocated ports, and emits `LeaseChanged` followed by `DeviceRemoved`.
-4. **RAM-floor invariant**: `acquire` checks host available memory (via an injectable `MemoryProbe`) against `config.host_ram_floor_bytes` plus in-flight clone reservations before spawning a new clone, failing fast with `PodraError::InsufficientHostMemory`.
-5. **Audit event ordering**: Every state transition and `exec` call emits a strictly monotonically sequenced `FleetEvent` (`seq: u64`) covering `DeviceAdded`, `DeviceRemoved`, `LeaseChanged`, `TakeoverChanged`, `AgentActionStarted`, and `AgentActionFinished`.
+1. **Single-owner lease invariant**: A device is in exactly one state: `Idle`, `AgentBound { lease_id, agent, expires_at_ms }`, or `HumanTakeover { paused_lease_id, agent, since_ms }`. Remaining lease TTL is held privately while paused and resumes upon `resume_agent`.
+2. **Takeover barrier & human guard invariant**: When `exec` or `snapshot` arrives with `Target::Lease(lease_id)` while that device is in `HumanTakeover`, `Fleet` emits `AgentActionParked` and **parks** the call on an internal `tokio::sync::Notify` until `resume_agent` fires or `takeover_wait_timeout` elapses (returning `PodraError::PausedByHuman { device_id, since_ms }`). Human operations (`Target::Human(device_id)`) are permitted on `Idle` and `HumanTakeover` devices and rejected with `PodraError::DeviceAlreadyLeased` while `AgentBound` (the human must call `pause_for_human` first). Per-device operation serialization prevents mid-flight backend overlap and event-order inversion.
+3. **Ephemeral cleanup invariant**: Releasing an ephemeral clone or expiring its TTL terminates the clone via `DeviceBackend::terminate`; only once `terminate` succeeds does `Fleet` release allocated ports and emit `LeaseChanged(Idle)` followed by `DeviceRemoved`. If `terminate` fails, allocated ports stay reserved and `DeviceRemoved` is not emitted so a live process cannot collide with a new clone.
+4. **RAM-floor invariant**: `acquire` probes host available memory (via an injectable `MemoryProbe`, outside synchronous locks) against `config.host_ram_floor_bytes` plus in-flight clone reservations before spawning a new clone, failing fast with `PodraError::InsufficientHostMemory`.
+5. **Single-retry offline recovery invariant**: When `DeviceBackend::exec` or `DeviceBackend::snapshot` fails with a recoverable offline error (`PodraError::DeviceOffline`), `Fleet` invokes `DeviceBackend::health_recover` once and retries the operation once if `Healthy`/`Recovered`.
+6. **Audit event ordering**: Every state transition, parked call, and `exec`/`snapshot` call emits a strictly monotonically sequenced `FleetEvent` (`seq: u64`) covering `DeviceAdded`, `DeviceRemoved`, `LeaseChanged`, `TakeoverChanged`, `AgentActionParked`, `AgentActionStarted`, and `AgentActionFinished`.
 
 **Hidden Behind the Seam**:
 - Dynamic ADB console port (`5554, 5556, ...`) and gRPC port (`8554, 8556, ...`) allocation.
 - In-flight spawn RAM reservation and cancel-safe port rollback on failure.
-- Background and explicit TTL lease reaping (`reap_expired_leases`).
-- Per-device `tokio::sync::Notify` takeover barriers with lost-wakeup-free waiter registration.
+- Background, explicit, and opportunistic TTL lease reaping (`reap_expired_leases`).
+- Per-device async operation serialization (`op_lock`) and `tokio::sync::Notify` takeover barriers with lost-wakeup-free waiter registration.
+- Startup QCOW2 lock & zombie-process sweeping (delivered with the real QEMU/ADB adapters in PR #2).
 - Unix domain socket JSON-RPC transport (`DaemonServer` / `DaemonClient`) implementing `FleetControl` transparently across process boundaries.
 
 ---
@@ -158,8 +160,8 @@ pub trait DeviceBackend: Send + Sync {
 ```
 
 **Adapters at Seam 2**:
-1. **`AndroidEmulatorAdapter`**: `-read-only -no-window -no-snapshot-save` QCOW2 clones, per-PID `-grpc-use-jwt` client, and pure-Rust ADB client.
-2. **`AndroidUsbAdapter`**: Physical USB/Wi-Fi Android devices via ADB with ghost/offline recovery and explicit `UnsupportedOnPhysicalDevice` for clone/snapshot operations.
+1. **`AndroidEmulatorAdapter` (Planned PR #2)**: `-read-only -no-window -no-snapshot-save` QCOW2 clones, per-PID `-grpc-use-jwt` client, pure-Rust ADB client, and startup QCOW2 lock / zombie sweeper.
+2. **`AndroidUsbAdapter` (Planned PR #2)**: Physical USB/Wi-Fi Android devices via ADB with ghost/offline recovery (`health_recover`) and explicit `UnsupportedOnPhysicalDevice` for clone/snapshot operations.
 3. **`IosSimulatorAdapter` (v0.2)**: Wraps `xcrun simctl`.
 4. **`FakeDeviceBackend` (`podra_core::testing`)**: Deterministic in-memory adapter with snapshot tables, operation recording, latency, and fault injection for integration tests across `podra-core`, `podra-cli`, and `podra-app`.
 

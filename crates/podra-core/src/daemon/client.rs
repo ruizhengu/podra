@@ -75,40 +75,59 @@ impl DaemonClient {
             DaemonResponse::Err { error } => Err(error),
         }
     }
+
+    async fn rpc_expect<T>(
+        &self,
+        method: &str,
+        request: DaemonRequest,
+        extract: fn(DaemonResult) -> Option<T>,
+    ) -> Result<T, PodraError> {
+        let res = self.rpc(request).await?;
+        let variant = res.variant_name();
+        extract(res).ok_or_else(|| PodraError::Protocol {
+            message: format!("unexpected response variant `{variant}` for {method}"),
+        })
+    }
+
+    async fn rpc_unit(&self, method: &str, request: DaemonRequest) -> Result<(), PodraError> {
+        self.rpc_expect(method, request, |res| match res {
+            DaemonResult::Unit => Some(()),
+            _ => None,
+        })
+        .await
+    }
 }
 
 #[async_trait]
 impl FleetControl for DaemonClient {
     async fn list_devices(&self) -> Result<Vec<DeviceSnapshot>, PodraError> {
-        match self.rpc(DaemonRequest::ListDevices).await? {
-            DaemonResult::Devices(devices) => Ok(devices),
-            other => Err(PodraError::Protocol {
-                message: format!("unexpected response for list_devices: {other:?}"),
-            }),
-        }
+        self.rpc_expect(
+            "list_devices",
+            DaemonRequest::ListDevices,
+            |res| match res {
+                DaemonResult::Devices(devices) => Some(devices),
+                _ => None,
+            },
+        )
+        .await
     }
 
     async fn acquire(&self, req: AcquireRequest) -> Result<Lease, PodraError> {
-        match self.rpc(DaemonRequest::Acquire(req)).await? {
-            DaemonResult::Lease(lease) => Ok(lease),
-            other => Err(PodraError::Protocol {
-                message: format!("unexpected response for acquire: {other:?}"),
-            }),
-        }
+        self.rpc_expect("acquire", DaemonRequest::Acquire(req), |res| match res {
+            DaemonResult::Lease(lease) => Some(lease),
+            _ => None,
+        })
+        .await
     }
 
     async fn release(&self, lease_id: &LeaseId) -> Result<(), PodraError> {
-        match self
-            .rpc(DaemonRequest::Release {
+        self.rpc_unit(
+            "release",
+            DaemonRequest::Release {
                 lease_id: lease_id.clone(),
-            })
-            .await?
-        {
-            DaemonResult::Unit => Ok(()),
-            other => Err(PodraError::Protocol {
-                message: format!("unexpected response for release: {other:?}"),
-            }),
-        }
+            },
+        )
+        .await
     }
 
     async fn bind_agent(
@@ -116,64 +135,66 @@ impl FleetControl for DaemonClient {
         agent: AgentIdentity,
         device_id: &DeviceId,
     ) -> Result<Lease, PodraError> {
-        match self
-            .rpc(DaemonRequest::BindAgent {
+        self.rpc_expect(
+            "bind_agent",
+            DaemonRequest::BindAgent {
                 agent,
                 device_id: device_id.clone(),
-            })
-            .await?
-        {
-            DaemonResult::Lease(lease) => Ok(lease),
-            other => Err(PodraError::Protocol {
-                message: format!("unexpected response for bind_agent: {other:?}"),
-            }),
-        }
+            },
+            |res| match res {
+                DaemonResult::Lease(lease) => Some(lease),
+                _ => None,
+            },
+        )
+        .await
     }
 
     async fn pause_for_human(&self, device_id: &DeviceId) -> Result<TakeoverTicket, PodraError> {
-        match self
-            .rpc(DaemonRequest::PauseForHuman {
+        self.rpc_expect(
+            "pause_for_human",
+            DaemonRequest::PauseForHuman {
                 device_id: device_id.clone(),
-            })
-            .await?
-        {
-            DaemonResult::Takeover(ticket) => Ok(ticket),
-            other => Err(PodraError::Protocol {
-                message: format!("unexpected response for pause_for_human: {other:?}"),
-            }),
-        }
+            },
+            |res| match res {
+                DaemonResult::Takeover(ticket) => Some(ticket),
+                _ => None,
+            },
+        )
+        .await
     }
 
     async fn resume_agent(&self, device_id: &DeviceId) -> Result<(), PodraError> {
-        match self
-            .rpc(DaemonRequest::ResumeAgent {
+        self.rpc_unit(
+            "resume_agent",
+            DaemonRequest::ResumeAgent {
                 device_id: device_id.clone(),
-            })
-            .await?
-        {
-            DaemonResult::Unit => Ok(()),
-            other => Err(PodraError::Protocol {
-                message: format!("unexpected response for resume_agent: {other:?}"),
-            }),
-        }
+            },
+        )
+        .await
     }
 
     async fn snapshot(&self, target: Target, op: SnapshotOp) -> Result<SnapshotInfo, PodraError> {
-        match self.rpc(DaemonRequest::Snapshot { target, op }).await? {
-            DaemonResult::Snapshot(info) => Ok(info),
-            other => Err(PodraError::Protocol {
-                message: format!("unexpected response for snapshot: {other:?}"),
-            }),
-        }
+        self.rpc_expect(
+            "snapshot",
+            DaemonRequest::Snapshot { target, op },
+            |res| match res {
+                DaemonResult::Snapshot(info) => Some(info),
+                _ => None,
+            },
+        )
+        .await
     }
 
     async fn exec(&self, target: Target, op: DeviceOp) -> Result<DeviceOpResult, PodraError> {
-        match self.rpc(DaemonRequest::Exec { target, op }).await? {
-            DaemonResult::Exec(result) => Ok(result),
-            other => Err(PodraError::Protocol {
-                message: format!("unexpected response for exec: {other:?}"),
-            }),
-        }
+        self.rpc_expect(
+            "exec",
+            DaemonRequest::Exec { target, op },
+            |res| match res {
+                DaemonResult::Exec(result) => Some(result),
+                _ => None,
+            },
+        )
+        .await
     }
 
     async fn subscribe(&self) -> Result<broadcast::Receiver<FleetEvent>, PodraError> {
@@ -196,7 +217,10 @@ impl FleetControl for DaemonClient {
             DaemonResponse::Err { error } => return Err(error),
             DaemonResponse::Ok { payload } => {
                 return Err(PodraError::Protocol {
-                    message: format!("unexpected response for subscribe: {payload:?}"),
+                    message: format!(
+                        "unexpected response variant `{}` for subscribe",
+                        payload.variant_name()
+                    ),
                 });
             }
         }

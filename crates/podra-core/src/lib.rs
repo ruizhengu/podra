@@ -19,5 +19,5 @@ pub use fleet::{Fleet, FleetControl};
 pub use types::{
     AcquireRequest, AgentIdentity, DeviceId, DeviceKind, DeviceOp, DeviceOpResult, DeviceSnapshot,
     DeviceSpec, DeviceState, FleetEvent, FleetEventKind, Lease, LeaseId, SnapshotInfo, SnapshotOp,
-    TakeoverTicket, Target, now_epoch_ms,
+    TakeoverTicket, Target,
 };

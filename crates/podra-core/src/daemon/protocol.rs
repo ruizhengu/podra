@@ -9,12 +9,12 @@ use crate::types::{
 };
 
 /// Maximum allowed single JSON-RPC frame size (16 MiB).
-pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+pub(super) const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 /// Newline-delimited JSON-RPC request sent by [`super::DaemonClient`] to [`super::DaemonServer`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params", rename_all = "snake_case")]
-pub enum DaemonRequest {
+pub(super) enum DaemonRequest {
     ListDevices,
     Acquire(AcquireRequest),
     Release {
@@ -44,7 +44,7 @@ pub enum DaemonRequest {
 /// Successful payload variants returned inside [`DaemonResponse::Ok`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "result", content = "data", rename_all = "snake_case")]
-pub enum DaemonResult {
+pub(super) enum DaemonResult {
     Devices(Vec<DeviceSnapshot>),
     Lease(Lease),
     Unit,
@@ -54,10 +54,24 @@ pub enum DaemonResult {
     Subscribed,
 }
 
+impl DaemonResult {
+    pub(super) const fn variant_name(&self) -> &'static str {
+        match self {
+            Self::Devices(_) => "devices",
+            Self::Lease(_) => "lease",
+            Self::Unit => "unit",
+            Self::Takeover(_) => "takeover",
+            Self::Snapshot(_) => "snapshot",
+            Self::Exec(_) => "exec",
+            Self::Subscribed => "subscribed",
+        }
+    }
+}
+
 /// Top-level JSON-RPC response frame.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
-pub enum DaemonResponse {
+pub(super) enum DaemonResponse {
     Ok { payload: DaemonResult },
     Err { error: PodraError },
 }
@@ -65,13 +79,13 @@ pub enum DaemonResponse {
 /// Stream frame written on a subscribed Unix socket connection after `DaemonResult::Subscribed`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "frame", rename_all = "snake_case")]
-pub enum EventStreamFrame {
+pub(super) enum EventStreamFrame {
     Event { event: Box<FleetEvent> },
     Lagged { skipped: u64 },
 }
 
 /// Serializes `value` as a single newline-delimited JSON frame and flushes the stream.
-pub async fn write_frame<W, T>(writer: &mut W, value: &T) -> Result<(), PodraError>
+pub(super) async fn write_frame<W, T>(writer: &mut W, value: &T) -> Result<(), PodraError>
 where
     W: AsyncWrite + Unpin,
     T: Serialize,
@@ -102,7 +116,7 @@ where
 }
 
 /// Reads a single bounded newline-delimited JSON frame. Returns `Ok(None)` on clean EOF.
-pub async fn read_frame<R, T>(reader: &mut R) -> Result<Option<T>, PodraError>
+pub(super) async fn read_frame<R, T>(reader: &mut R) -> Result<Option<T>, PodraError>
 where
     R: AsyncBufRead + Unpin,
     T: DeserializeOwned,
@@ -123,12 +137,6 @@ where
         return Ok(None);
     }
 
-    if !buf.ends_with(b"\n") && buf.len() > MAX_FRAME_BYTES {
-        return Err(PodraError::Protocol {
-            message: format!("frame exceeded maximum size of {MAX_FRAME_BYTES} bytes"),
-        });
-    }
-
     if buf.ends_with(b"\n") {
         buf.pop();
         if buf.ends_with(b"\r") {
@@ -146,4 +154,118 @@ where
         message: format!("invalid JSON frame: {err}"),
     })?;
     Ok(Some(parsed))
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncWriteExt, BufReader};
+
+    use super::*;
+    use crate::types::{AgentIdentity, DeviceId, FleetEventKind, LeaseId};
+
+    #[tokio::test]
+    async fn write_and_read_frame_roundtrip_and_eof() {
+        let (mut writer, reader) = tokio::io::duplex(4096);
+        let mut reader = BufReader::new(reader);
+
+        let frame = EventStreamFrame::Event {
+            event: Box::new(FleetEvent {
+                seq: 7,
+                timestamp_ms: 1_700_000_000_000,
+                kind: FleetEventKind::AgentActionParked {
+                    device_id: DeviceId::new("emu-1"),
+                    lease_id: LeaseId::new("lease-1"),
+                    agent: AgentIdentity::new("claude"),
+                    action: "app_install".to_owned(),
+                },
+            }),
+        };
+
+        write_frame(&mut writer, &frame)
+            .await
+            .expect("write_frame failed");
+        write_frame(&mut writer, &EventStreamFrame::Lagged { skipped: 3 })
+            .await
+            .expect("write_frame lagged failed");
+        drop(writer);
+
+        let first = read_frame::<_, EventStreamFrame>(&mut reader)
+            .await
+            .expect("read_frame 1 failed")
+            .expect("expected first frame");
+        assert!(matches!(
+            first,
+            EventStreamFrame::Event { event }
+            if event.seq == 7
+                && matches!(
+                    event.kind,
+                    FleetEventKind::AgentActionParked { ref action, .. } if action == "app_install"
+                )
+        ));
+
+        let second = read_frame::<_, EventStreamFrame>(&mut reader)
+            .await
+            .expect("read_frame 2 failed")
+            .expect("expected lagged frame");
+        assert!(matches!(second, EventStreamFrame::Lagged { skipped: 3 }));
+
+        let eof = read_frame::<_, EventStreamFrame>(&mut reader)
+            .await
+            .expect("eof read failed");
+        assert!(eof.is_none());
+    }
+
+    #[tokio::test]
+    async fn read_frame_handles_crlf_and_rejects_malformed_json() {
+        let mut reader = BufReader::new(&b"{\"frame\":\"lagged\",\"skipped\":4}\r\n"[..]);
+        let parsed = read_frame::<_, EventStreamFrame>(&mut reader)
+            .await
+            .expect("crlf frame should parse")
+            .expect("expected frame");
+        assert!(matches!(parsed, EventStreamFrame::Lagged { skipped: 4 }));
+
+        let mut bad_reader = BufReader::new(&b"{not-json\n"[..]);
+        let err = read_frame::<_, DaemonRequest>(&mut bad_reader)
+            .await
+            .expect_err("malformed json must fail");
+        assert!(matches!(err, PodraError::Protocol { .. }));
+    }
+
+    #[tokio::test]
+    async fn read_frame_enforces_exact_max_frame_bytes_boundary() {
+        // Exact MAX_FRAME_BYTES JSON string payload terminated by "\r\n" must succeed.
+        let mut exact_payload = Vec::with_capacity(MAX_FRAME_BYTES + 2);
+        exact_payload.push(b'"');
+        exact_payload.resize(MAX_FRAME_BYTES - 1, b'x');
+        exact_payload.push(b'"');
+        assert_eq!(exact_payload.len(), MAX_FRAME_BYTES);
+        exact_payload.extend_from_slice(b"\r\n");
+
+        let mut exact_reader = BufReader::new(exact_payload.as_slice());
+        let decoded: String = read_frame(&mut exact_reader)
+            .await
+            .expect("exact max-size CRLF frame should succeed")
+            .expect("expected frame");
+        assert_eq!(decoded.len(), MAX_FRAME_BYTES - 2);
+
+        // MAX_FRAME_BYTES + 1 with "\n", with "\r\n", and without terminator must all fail.
+        for suffix in [&b"\n"[..], &b"\r\n"[..], &b""[..]] {
+            let mut oversized = vec![b'a'; MAX_FRAME_BYTES + 1];
+            oversized.extend_from_slice(suffix);
+            let mut reader = BufReader::new(oversized.as_slice());
+            let err = read_frame::<_, String>(&mut reader)
+                .await
+                .expect_err("oversized frame must return Protocol error");
+            assert!(matches!(err, PodraError::Protocol { .. }));
+        }
+
+        // write_frame also rejects payloads larger than MAX_FRAME_BYTES.
+        let (mut writer, _reader) = tokio::io::duplex(64);
+        let too_large = "x".repeat(MAX_FRAME_BYTES);
+        let err = write_frame(&mut writer, &too_large)
+            .await
+            .expect_err("write_frame must reject oversized payload");
+        assert!(matches!(err, PodraError::Protocol { .. }));
+        let _ = writer.shutdown().await;
+    }
 }

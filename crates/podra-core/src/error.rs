@@ -48,6 +48,12 @@ pub enum PodraError {
     #[error("snapshot not found: {name}")]
     SnapshotNotFound { name: String },
 
+    #[error("device {device_id} is offline: {message}")]
+    DeviceOffline {
+        device_id: DeviceId,
+        message: String,
+    },
+
     #[error("backend error: {message}")]
     Backend { message: String },
 
@@ -56,4 +62,13 @@ pub enum PodraError {
 
     #[error("protocol error: {message}")]
     Protocol { message: String },
+}
+
+impl PodraError {
+    /// Returns `true` when the error indicates a transient/offline device condition
+    /// that warrants a single [`crate::DeviceBackend::health_recover`] attempt.
+    #[must_use]
+    pub const fn is_recoverable_device_error(&self) -> bool {
+        matches!(self, Self::DeviceOffline { .. })
+    }
 }

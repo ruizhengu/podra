@@ -175,7 +175,6 @@ pub enum DeviceState {
         paused_lease_id: LeaseId,
         agent: AgentIdentity,
         since_ms: u64,
-        expires_at_ms: u64,
     },
 }
 
@@ -398,6 +397,12 @@ pub enum FleetEventKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         since_ms: Option<u64>,
     },
+    AgentActionParked {
+        device_id: DeviceId,
+        lease_id: LeaseId,
+        agent: AgentIdentity,
+        action: String,
+    },
     AgentActionStarted {
         device_id: DeviceId,
         lease_id: LeaseId,
@@ -417,7 +422,7 @@ pub enum FleetEventKind {
 
 /// Current wall-clock time in Unix epoch milliseconds.
 #[must_use]
-pub fn now_epoch_ms() -> u64 {
+pub(crate) fn now_epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))

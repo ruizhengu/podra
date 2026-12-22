@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -68,13 +68,16 @@ struct FakeBackendState {
     devices: HashMap<DeviceId, FakeDeviceRecord>,
     terminated: Vec<DeviceId>,
     executed_ops: Vec<(DeviceId, DeviceOp)>,
-    executed_snapshots: Vec<(DeviceId, SnapshotOp)>,
+    health_recover_calls: Vec<DeviceId>,
     next_clone_seq: u64,
     spawn_delay: Option<Duration>,
     exec_delay: Option<Duration>,
     terminate_delay: Option<Duration>,
     fail_next_spawn: Option<PodraError>,
-    fail_next_exec: Option<PodraError>,
+    fail_next_exec: VecDeque<PodraError>,
+    fail_next_snapshot: VecDeque<PodraError>,
+    fail_next_terminate: Option<PodraError>,
+    health_recover_result: Option<Result<HealthState, PodraError>>,
     memory_probe: Option<(FakeMemoryProbe, u64)>,
 }
 
@@ -176,7 +179,19 @@ impl FakeDeviceBackend {
     }
 
     pub fn fail_next_exec(&self, err: PodraError) {
-        self.lock_state().fail_next_exec = Some(err);
+        self.lock_state().fail_next_exec.push_back(err);
+    }
+
+    pub fn fail_next_snapshot(&self, err: PodraError) {
+        self.lock_state().fail_next_snapshot.push_back(err);
+    }
+
+    pub fn fail_next_terminate(&self, err: PodraError) {
+        self.lock_state().fail_next_terminate = Some(err);
+    }
+
+    pub fn set_health_recover_result(&self, result: Option<Result<HealthState, PodraError>>) {
+        self.lock_state().health_recover_result = result;
     }
 
     #[must_use]
@@ -190,13 +205,8 @@ impl FakeDeviceBackend {
     }
 
     #[must_use]
-    pub fn executed_snapshots(&self) -> Vec<(DeviceId, SnapshotOp)> {
-        self.lock_state().executed_snapshots.clone()
-    }
-
-    #[must_use]
-    pub fn active_device_ids(&self) -> Vec<DeviceId> {
-        self.lock_state().devices.keys().cloned().collect()
+    pub fn health_recover_calls(&self) -> Vec<DeviceId> {
+        self.lock_state().health_recover_calls.clone()
     }
 }
 
@@ -282,6 +292,9 @@ impl DeviceBackend for FakeDeviceBackend {
         }
 
         let mut state = self.lock_state();
+        if let Some(err) = state.fail_next_terminate.take() {
+            return Err(err);
+        }
         if handle.kind == DeviceKind::AndroidUsb {
             return Err(PodraError::UnsupportedOnPhysicalDevice {
                 operation: "terminate".to_owned(),
@@ -312,9 +325,9 @@ impl DeviceBackend for FakeDeviceBackend {
         }
 
         let mut state = self.lock_state();
-        state
-            .executed_snapshots
-            .push((handle.id.clone(), op.clone()));
+        if let Some(err) = state.fail_next_snapshot.pop_front() {
+            return Err(err);
+        }
         let rec = state
             .devices
             .get_mut(&handle.id)
@@ -354,7 +367,7 @@ impl DeviceBackend for FakeDeviceBackend {
         }
 
         let mut state = self.lock_state();
-        if let Some(err) = state.fail_next_exec.take() {
+        if let Some(err) = state.fail_next_exec.pop_front() {
             return Err(err);
         }
         if !state.devices.contains_key(&handle.id) {
@@ -395,9 +408,13 @@ impl DeviceBackend for FakeDeviceBackend {
     }
 
     async fn health_recover(&self, handle: &DeviceHandle) -> Result<HealthState, PodraError> {
-        let state = self.lock_state();
+        let mut state = self.lock_state();
+        state.health_recover_calls.push(handle.id.clone());
+        if let Some(result) = state.health_recover_result.clone() {
+            return result;
+        }
         if state.devices.contains_key(&handle.id) {
-            Ok(HealthState::Healthy)
+            Ok(HealthState::Recovered)
         } else {
             Err(PodraError::DeviceNotFound {
                 device_id: handle.id.clone(),
