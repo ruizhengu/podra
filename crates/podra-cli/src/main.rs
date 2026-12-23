@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
+use podra_cli::mcp::{McpServer, McpServerConfig};
 use podra_core::{
     AcquireRequest, AgentIdentity, AndroidEmulatorAdapter, AndroidEmulatorConfig,
     AndroidUsbAdapter, AndroidUsbConfig, BootstrapProgress, CompositeDeviceBackend, DaemonClient,
@@ -81,6 +82,17 @@ enum Commands {
 
     /// Run the foreground Podra fleet daemon on the configured Unix domain socket.
     Daemon,
+
+    /// Run a stateful stdio MCP server for AI coding agents (Claude Code, Codex, Cursor, Gemini).
+    Mcp {
+        /// Override agent display name (otherwise read from MCP `initialize.clientInfo`).
+        #[arg(long)]
+        agent: Option<String>,
+
+        /// Optional worktree or task label shown in the Agent Dock (defaults to PODRA_AGENT_WORKTREE).
+        #[arg(long)]
+        worktree: Option<String>,
+    },
 
     /// List managed devices, ownership state, active agent, and lease ID.
     Ps,
@@ -216,6 +228,20 @@ async fn run(cli: Cli) -> Result<(), PodraError> {
             render_bootstrap(&ready, cli.json)
         }
         Commands::Daemon => run_daemon(socket_path).await,
+        Commands::Mcp { agent, worktree } => {
+            let worktree = worktree.or_else(|| std::env::var("PODRA_AGENT_WORKTREE").ok());
+            let client = DaemonClient::connect_or_spawn_default(socket_path).await?;
+            let server = McpServer::new(
+                Arc::new(client) as Arc<dyn FleetControl>,
+                McpServerConfig {
+                    agent_name_override: agent,
+                    worktree,
+                },
+            );
+            let stdin = tokio::io::BufReader::new(tokio::io::stdin());
+            let stdout = tokio::io::stdout();
+            server.serve(stdin, stdout).await
+        }
         Commands::Ps => {
             let client = DaemonClient::connect_or_spawn_default(socket_path).await?;
             let devices = client.list_devices().await?;
