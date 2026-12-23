@@ -124,12 +124,13 @@ pub trait FleetControl: Send + Sync {
 6. **Audit event ordering**: Every state transition, parked call, and `exec`/`snapshot` call emits a strictly monotonically sequenced `FleetEvent` (`seq: u64`) covering `DeviceAdded`, `DeviceRemoved`, `LeaseChanged`, `TakeoverChanged`, `AgentActionParked`, `AgentActionStarted`, and `AgentActionFinished`.
 
 **Hidden Behind the Seam**:
-- Dynamic ADB console port (`5554, 5556, ...`) and gRPC port (`8554, 8556, ...`) allocation.
+- Dynamic ADB console port (`5554, 5556, ...`) and gRPC port (`8554, 8556, ...`) allocation with cross-role collision checks and orphan duplicate-clone cleanup tracking.
+- Bounded metadata validation (`AgentIdentity`, `DeviceSpec`, `SnapshotOp`) ensuring committed state stays within daemon frame bounds.
 - In-flight spawn RAM reservation and cancel-safe port rollback on failure.
 - Background, explicit, and opportunistic TTL lease reaping (`reap_expired_leases`).
-- Per-device async operation serialization (`op_lock`) and `tokio::sync::Notify` takeover barriers with lost-wakeup-free waiter registration.
+- Per-`DeviceId` async operation serialization (`op_lock`) preserved across disconnect/reconnect cycles with per-record generation guards, plus `tokio::sync::Notify` takeover barriers with lost-wakeup-free waiter registration.
 - Startup QCOW2 lock & zombie-process sweeping (delivered with the real QEMU/ADB adapters in PR #2).
-- Unix domain socket JSON-RPC transport (`DaemonServer` / `DaemonClient`) implementing `FleetControl` transparently across process boundaries.
+- Unix domain socket JSON-RPC transport (`DaemonServer` / `DaemonClient`) implementing `FleetControl` transparently across process boundaries, with same-UID peer credential verification (`0o600` socket / `0o700` dir / `peer_cred`), per-path `flock` + inode-verified socket ownership, lease response-overflow compensation, and explicit subscription closure on upstream lag.
 
 ---
 

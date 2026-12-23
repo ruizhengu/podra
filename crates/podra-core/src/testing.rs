@@ -1,9 +1,10 @@
 use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use tokio::sync::Notify;
 
 use crate::backend::{
     CloneSpec, DeviceBackend, DeviceHandle, DiscoveredDevice, HealthState, SpawnedDevice,
@@ -53,6 +54,64 @@ impl MemoryProbe for FakeMemoryProbe {
     }
 }
 
+/// Deterministic synchronization gate for pausing a single backend call inside
+/// [`FakeDeviceBackend`] so concurrency tests verify ordering without sleeps.
+#[derive(Debug, Clone)]
+pub struct BackendGate {
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+    has_entered: Arc<AtomicBool>,
+    is_released: Arc<AtomicBool>,
+}
+
+impl BackendGate {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            entered: Arc::new(Notify::new()),
+            release: Arc::new(Notify::new()),
+            has_entered: Arc::new(AtomicBool::new(false)),
+            is_released: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn mark_entered(&self) {
+        self.has_entered.store(true, Ordering::SeqCst);
+        self.entered.notify_waiters();
+    }
+
+    async fn wait_released(&self) {
+        let notified = self.release.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if !self.is_released.load(Ordering::SeqCst) {
+            notified.await;
+        }
+    }
+
+    /// Waits until the armed backend operation has entered the backend method.
+    pub async fn wait_entered(&self) {
+        let notified = self.entered.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if !self.has_entered.load(Ordering::SeqCst) {
+            notified.await;
+        }
+    }
+
+    /// Allows the paused backend operation to finish.
+    pub fn release(&self) {
+        self.is_released.store(true, Ordering::SeqCst);
+        self.release.notify_waiters();
+    }
+}
+
+impl Default for BackendGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[derive(Debug, Clone)]
 struct FakeDeviceRecord {
     handle: DeviceHandle,
@@ -73,6 +132,10 @@ struct FakeBackendState {
     spawn_delay: Option<Duration>,
     exec_delay: Option<Duration>,
     terminate_delay: Option<Duration>,
+    exec_gates: VecDeque<BackendGate>,
+    snapshot_gates: VecDeque<BackendGate>,
+    spawn_gates: VecDeque<BackendGate>,
+    terminate_gates: VecDeque<BackendGate>,
     fail_next_spawn: Option<PodraError>,
     fail_next_exec: VecDeque<PodraError>,
     fail_next_snapshot: VecDeque<PodraError>,
@@ -174,6 +237,38 @@ impl FakeDeviceBackend {
         self.lock_state().terminate_delay = delay;
     }
 
+    /// Arms a deterministic entry/release gate for the next `exec` backend call.
+    #[must_use]
+    pub fn arm_exec_gate(&self) -> BackendGate {
+        let gate = BackendGate::new();
+        self.lock_state().exec_gates.push_back(gate.clone());
+        gate
+    }
+
+    /// Arms a deterministic entry/release gate for the next `snapshot` backend call.
+    #[must_use]
+    pub fn arm_snapshot_gate(&self) -> BackendGate {
+        let gate = BackendGate::new();
+        self.lock_state().snapshot_gates.push_back(gate.clone());
+        gate
+    }
+
+    /// Arms a deterministic entry/release gate for the next `spawn_clone` backend call.
+    #[must_use]
+    pub fn arm_spawn_gate(&self) -> BackendGate {
+        let gate = BackendGate::new();
+        self.lock_state().spawn_gates.push_back(gate.clone());
+        gate
+    }
+
+    /// Arms a deterministic entry/release gate for the next `terminate` backend call.
+    #[must_use]
+    pub fn arm_terminate_gate(&self) -> BackendGate {
+        let gate = BackendGate::new();
+        self.lock_state().terminate_gates.push_back(gate.clone());
+        gate
+    }
+
     pub fn fail_next_spawn(&self, err: PodraError) {
         self.lock_state().fail_next_spawn = Some(err);
     }
@@ -230,7 +325,14 @@ impl DeviceBackend for FakeDeviceBackend {
     }
 
     async fn spawn_clone(&self, spec: CloneSpec) -> Result<SpawnedDevice, PodraError> {
-        let delay = self.lock_state().spawn_delay;
+        let (delay, gate) = {
+            let mut state = self.lock_state();
+            (state.spawn_delay, state.spawn_gates.pop_front())
+        };
+        if let Some(gate) = gate {
+            gate.mark_entered();
+            gate.wait_released().await;
+        }
         if let Some(delay) = delay {
             tokio::time::sleep(delay).await;
         }
@@ -286,7 +388,14 @@ impl DeviceBackend for FakeDeviceBackend {
     }
 
     async fn terminate(&self, handle: &DeviceHandle) -> Result<(), PodraError> {
-        let delay = self.lock_state().terminate_delay;
+        let (delay, gate) = {
+            let mut state = self.lock_state();
+            (state.terminate_delay, state.terminate_gates.pop_front())
+        };
+        if let Some(gate) = gate {
+            gate.mark_entered();
+            gate.wait_released().await;
+        }
         if let Some(delay) = delay {
             tokio::time::sleep(delay).await;
         }
@@ -322,6 +431,12 @@ impl DeviceBackend for FakeDeviceBackend {
             return Err(PodraError::UnsupportedOnPhysicalDevice {
                 operation: op.op_name().to_owned(),
             });
+        }
+
+        let gate = self.lock_state().snapshot_gates.pop_front();
+        if let Some(gate) = gate {
+            gate.mark_entered();
+            gate.wait_released().await;
         }
 
         let mut state = self.lock_state();
@@ -361,7 +476,14 @@ impl DeviceBackend for FakeDeviceBackend {
         handle: &DeviceHandle,
         op: DeviceOp,
     ) -> Result<DeviceOpResult, PodraError> {
-        let delay = self.lock_state().exec_delay;
+        let (delay, gate) = {
+            let mut state = self.lock_state();
+            (state.exec_delay, state.exec_gates.pop_front())
+        };
+        if let Some(gate) = gate {
+            gate.mark_entered();
+            gate.wait_released().await;
+        }
         if let Some(delay) = delay {
             tokio::time::sleep(delay).await;
         }

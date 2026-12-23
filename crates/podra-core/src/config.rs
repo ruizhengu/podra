@@ -115,24 +115,52 @@ fn query_host_available_bytes() -> u64 {
     reclaimable_pages.saturating_mul(page_size)
 }
 
-#[cfg(target_os = "linux")]
-fn query_host_available_bytes() -> u64 {
-    let Ok(contents) = std::fs::read_to_string("/proc/meminfo") else {
-        return 0;
-    };
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_meminfo_available_bytes(contents: &str) -> u64 {
     for line in contents.lines() {
-        if let Some(rest) = line.strip_prefix("MemAvailable:") {
-            if let Some(kb_str) = rest.split_whitespace().next() {
-                if let Ok(kb) = kb_str.parse::<u64>() {
-                    return kb.saturating_mul(1024);
-                }
-            }
+        if let Some(rest) = line.strip_prefix("MemAvailable:")
+            && let Some(kb_str) = rest.split_whitespace().next()
+            && let Ok(kb) = kb_str.parse::<u64>()
+        {
+            return kb.saturating_mul(1024);
         }
     }
     0
 }
 
+#[cfg(target_os = "linux")]
+fn query_host_available_bytes() -> u64 {
+    let Ok(contents) = std::fs::read_to_string("/proc/meminfo") else {
+        return 0;
+    };
+    parse_proc_meminfo_available_bytes(&contents)
+}
+
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn query_host_available_bytes() -> u64 {
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_proc_meminfo_available_bytes;
+
+    #[test]
+    fn parse_proc_meminfo_extracts_available_bytes() {
+        let sample = "\
+MemTotal:       32768000 kB
+MemFree:         2048000 kB
+MemAvailable:   16384000 kB
+Buffers:          512000 kB
+";
+        assert_eq!(
+            parse_proc_meminfo_available_bytes(sample),
+            16_384_000 * 1024
+        );
+        assert_eq!(parse_proc_meminfo_available_bytes("MemFree: 1024 kB\n"), 0);
+        assert_eq!(
+            parse_proc_meminfo_available_bytes("MemAvailable: not-a-number kB\n"),
+            0
+        );
+    }
 }

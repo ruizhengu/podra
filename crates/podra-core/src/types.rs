@@ -4,6 +4,31 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::error::PodraError;
+
+/// Maximum allowed byte length for an agent display name.
+pub const MAX_AGENT_NAME_BYTES: usize = 256;
+/// Maximum allowed byte length for an agent session identifier.
+pub const MAX_AGENT_SESSION_ID_BYTES: usize = 256;
+/// Maximum allowed byte length for an agent worktree label/path.
+pub const MAX_AGENT_WORKTREE_BYTES: usize = 4096;
+/// Maximum allowed byte length for device spec and snapshot name metadata fields.
+pub const MAX_METADATA_FIELD_BYTES: usize = 256;
+/// Maximum number of tracked snapshots per device so inventory responses stay well within frame limits.
+pub const MAX_SNAPSHOTS_PER_DEVICE: usize = 256;
+
+fn validate_field_len(field: &str, value: &str, max_bytes: usize) -> Result<(), PodraError> {
+    if value.len() > max_bytes {
+        return Err(PodraError::InvalidInput {
+            message: format!(
+                "{field} length {} exceeds maximum {max_bytes} bytes",
+                value.len()
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Strongly typed unique identifier for a managed device (emulator, USB phone, or simulator).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -123,6 +148,19 @@ impl AgentIdentity {
         self
     }
 
+    /// Validates metadata byte limits and returns a normalized copy with trimmed fields
+    /// and a non-empty fallback name.
+    pub fn validate_and_normalize(&self) -> Result<Self, PodraError> {
+        validate_field_len("agent.name", &self.name, MAX_AGENT_NAME_BYTES)?;
+        if let Some(ref session_id) = self.session_id {
+            validate_field_len("agent.session_id", session_id, MAX_AGENT_SESSION_ID_BYTES)?;
+        }
+        if let Some(ref worktree) = self.worktree {
+            validate_field_len("agent.worktree", worktree, MAX_AGENT_WORKTREE_BYTES)?;
+        }
+        Ok(self.normalized())
+    }
+
     /// Returns a normalized copy with trimmed metadata and a non-empty fallback name.
     #[must_use]
     pub fn normalized(&self) -> Self {
@@ -219,6 +257,23 @@ pub struct DeviceSpec {
     pub snapshot_name: Option<String>,
 }
 
+impl DeviceSpec {
+    /// Validates string field lengths on the requested specification.
+    pub fn validate(&self) -> Result<(), PodraError> {
+        if let Some(ref avd_name) = self.avd_name {
+            validate_field_len("spec.avd_name", avd_name, MAX_METADATA_FIELD_BYTES)?;
+        }
+        if let Some(ref snapshot_name) = self.snapshot_name {
+            validate_field_len(
+                "spec.snapshot_name",
+                snapshot_name,
+                MAX_METADATA_FIELD_BYTES,
+            )?;
+        }
+        Ok(())
+    }
+}
+
 const fn default_ephemeral() -> bool {
     true
 }
@@ -272,6 +327,16 @@ impl SnapshotOp {
             Self::Save { .. } => "snapshot_save",
             Self::Restore { .. } => "snapshot_restore",
             Self::List => "snapshot_list",
+        }
+    }
+
+    /// Validates snapshot name byte limits.
+    pub fn validate(&self) -> Result<(), PodraError> {
+        match self {
+            Self::Save { name } | Self::Restore { name } => {
+                validate_field_len("snapshot.name", name, MAX_METADATA_FIELD_BYTES)
+            }
+            Self::List => Ok(()),
         }
     }
 }

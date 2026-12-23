@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::types::{DeviceId, LeaseId};
+use crate::types::{DeviceId, DeviceKind, LeaseId};
 
 /// Typed error surface shared across `Fleet`, `DeviceBackend`, and daemon transport.
 #[derive(Debug, Clone, PartialEq, Eq, Error, Serialize, Deserialize)]
@@ -44,6 +44,12 @@ pub enum PodraError {
 
     #[error("operation not supported on physical device: {operation}")]
     UnsupportedOnPhysicalDevice { operation: String },
+
+    #[error("operation {operation} is not supported for device kind {kind:?}")]
+    UnsupportedDeviceKind { kind: DeviceKind, operation: String },
+
+    #[error("invalid input: {message}")]
+    InvalidInput { message: String },
 
     #[error("snapshot not found: {name}")]
     SnapshotNotFound { name: String },

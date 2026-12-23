@@ -1,4 +1,7 @@
-use std::os::unix::fs::FileTypeExt;
+use std::ffi::OsString;
+use std::fs::{DirBuilder, File, OpenOptions, Permissions};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -10,12 +13,16 @@ use tokio::sync::{broadcast, watch};
 use tokio::task::JoinSet;
 
 use crate::daemon::protocol::{
-    DaemonRequest, DaemonResponse, DaemonResult, EventStreamFrame, read_frame, write_frame,
+    DaemonRequest, DaemonResponse, DaemonResult, EventStreamFrame, encode_frame, read_frame,
+    write_encoded_frame, write_frame,
 };
 use crate::error::PodraError;
 use crate::fleet::FleetControl;
 
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
+const SOCKET_DIR_MODE: u32 = 0o700;
+const SOCKET_FILE_MODE: u32 = 0o600;
 
 /// Handle to a running [`DaemonServer`] background task.
 pub struct DaemonHandle {
@@ -40,6 +47,11 @@ impl DaemonHandle {
 }
 
 /// Unix-domain-socket server exposing [`FleetControl`] to local CLI, MCP, and GUI clients.
+///
+/// Trust boundary: `DaemonServer` enforces same-UID local admission by restricting newly created
+/// parent directories (`0o700`), setting owner-only socket permissions (`0o600`), serializing
+/// pathname ownership with a per-path interprocess `flock`, and verifying kernel peer credentials
+/// (`peer_cred().uid() == geteuid()`) on every accepted connection.
 pub struct DaemonServer {
     socket_path: PathBuf,
     listener: UnixListener,
@@ -50,19 +62,37 @@ pub struct DaemonServer {
 impl DaemonServer {
     /// Binds a Unix domain socket at `socket_path`, removing any stale leftover socket file first.
     ///
-    /// Returns [`PodraError::Transport`] if another live daemon is already accepting connections
-    /// on `socket_path` or if `socket_path` exists and is not a Unix domain socket.
+    /// Returns [`PodraError::Transport`] if another live or draining daemon already owns
+    /// `socket_path` or if `socket_path` exists and is not a Unix domain socket.
     pub fn bind(socket_path: PathBuf, fleet: Arc<dyn FleetControl>) -> Result<Self, PodraError> {
         if let Some(parent) = socket_path.parent()
             && !parent.as_os_str().is_empty()
         {
-            std::fs::create_dir_all(parent).map_err(|err| PodraError::Transport {
-                message: format!(
-                    "failed to create socket parent directory {}: {err}",
-                    parent.display()
-                ),
-            })?;
+            DirBuilder::new()
+                .recursive(true)
+                .mode(SOCKET_DIR_MODE)
+                .create(parent)
+                .map_err(|err| PodraError::Transport {
+                    message: format!(
+                        "failed to create socket parent directory {}: {err}",
+                        parent.display()
+                    ),
+                })?;
         }
+
+        // Reject existing non-socket paths before creating a sibling lockfile.
+        if let Ok(metadata) = std::fs::symlink_metadata(&socket_path)
+            && !metadata.file_type().is_socket()
+        {
+            return Err(PodraError::Transport {
+                message: format!(
+                    "refusing to remove non-socket path at {}",
+                    socket_path.display()
+                ),
+            });
+        }
+
+        let lock_file = acquire_socket_lock(&socket_path)?;
 
         if let Ok(metadata) = std::fs::symlink_metadata(&socket_path) {
             if !metadata.file_type().is_socket() {
@@ -110,14 +140,43 @@ impl DaemonServer {
             }
         }
 
+        // Bind under the per-path lock and immediately tighten permissions to 0o600 without
+        // mutating process-global `umask`. Kernel peer-UID verification in `serve()` also blocks
+        // any non-owner UID before request bytes are read.
         let listener = UnixListener::bind(&socket_path).map_err(|err| PodraError::Transport {
             message: format!(
                 "failed to bind Unix socket {}: {err}",
                 socket_path.display()
             ),
         })?;
+
+        if let Err(err) =
+            std::fs::set_permissions(&socket_path, Permissions::from_mode(SOCKET_FILE_MODE))
+        {
+            let _ = std::fs::remove_file(&socket_path);
+            return Err(PodraError::Transport {
+                message: format!(
+                    "failed to restrict permissions on Unix socket {}: {err}",
+                    socket_path.display()
+                ),
+            });
+        }
+
+        let meta = std::fs::symlink_metadata(&socket_path).map_err(|err| {
+            let _ = std::fs::remove_file(&socket_path);
+            PodraError::Transport {
+                message: format!(
+                    "failed to stat bound Unix socket {}: {err}",
+                    socket_path.display()
+                ),
+            }
+        })?;
+
         let cleanup = SocketCleanupGuard {
             path: socket_path.clone(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+            _lock_file: lock_file,
         };
 
         Ok(Self {
@@ -155,6 +214,7 @@ impl DaemonServer {
             _cleanup,
             ..
         } = self;
+        let expected_uid = current_euid();
         let mut connections: JoinSet<()> = JoinSet::new();
 
         loop {
@@ -171,9 +231,14 @@ impl DaemonServer {
                         break;
                     }
                 }
+                Some(_) = connections.join_next(), if !connections.is_empty() => {}
                 accepted = listener.accept() => {
                     match accepted {
                         Ok((stream, _addr)) => {
+                            if let Err(err) = verify_peer_credentials(&stream, expected_uid) {
+                                tracing::warn!(error = %err, "rejected unauthorized daemon peer connection");
+                                continue;
+                            }
                             let fleet = Arc::clone(&fleet);
                             let conn_shutdown = shutdown.clone();
                             connections.spawn(async move {
@@ -184,6 +249,11 @@ impl DaemonServer {
                         }
                         Err(err) => {
                             tracing::warn!(error = %err, "failed to accept Unix socket connection");
+                            tokio::select! {
+                                biased;
+                                () = wait_for_shutdown(&mut shutdown) => break,
+                                () = tokio::time::sleep(ACCEPT_ERROR_BACKOFF) => {}
+                            }
                         }
                     }
                 }
@@ -210,20 +280,143 @@ impl DaemonServer {
 
 struct SocketCleanupGuard {
     path: PathBuf,
+    dev: u64,
+    ino: u64,
+    // Kept open until after `Drop::drop` removes the owned socket so no concurrent starter can
+    // race pathname cleanup during shutdown draining.
+    _lock_file: File,
 }
 
 impl Drop for SocketCleanupGuard {
     fn drop(&mut self) {
-        if let Err(err) = std::fs::remove_file(&self.path)
-            && err.kind() != std::io::ErrorKind::NotFound
-        {
-            tracing::warn!(
-                path = %self.path.display(),
-                error = %err,
-                "failed to remove daemon socket on shutdown"
-            );
+        match std::fs::symlink_metadata(&self.path) {
+            Ok(meta)
+                if meta.file_type().is_socket()
+                    && meta.dev() == self.dev
+                    && meta.ino() == self.ino =>
+            {
+                if let Err(err) = std::fs::remove_file(&self.path)
+                    && err.kind() != std::io::ErrorKind::NotFound
+                {
+                    tracing::warn!(
+                        path = %self.path.display(),
+                        error = %err,
+                        "failed to remove daemon socket on shutdown"
+                    );
+                }
+            }
+            Ok(_) => {
+                tracing::warn!(
+                    path = %self.path.display(),
+                    "skipping daemon socket removal because pathname ownership changed"
+                );
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                tracing::warn!(
+                    path = %self.path.display(),
+                    error = %err,
+                    "failed to stat daemon socket during shutdown cleanup"
+                );
+            }
         }
     }
+}
+
+fn lock_file_path(socket_path: &Path) -> PathBuf {
+    let mut os: OsString = socket_path.as_os_str().to_os_string();
+    os.push(".lock");
+    PathBuf::from(os)
+}
+
+fn acquire_socket_lock(socket_path: &Path) -> Result<File, PodraError> {
+    let lock_path = lock_file_path(socket_path);
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .mode(SOCKET_FILE_MODE)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&lock_path)
+        .map_err(|err| PodraError::Transport {
+            message: format!(
+                "failed to open daemon lockfile {}: {err}",
+                lock_path.display()
+            ),
+        })?;
+
+    let meta = file.metadata().map_err(|err| PodraError::Transport {
+        message: format!(
+            "failed to stat daemon lockfile {}: {err}",
+            lock_path.display()
+        ),
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(PodraError::Transport {
+            message: format!(
+                "daemon lockfile {} is not a regular file",
+                lock_path.display()
+            ),
+        });
+    }
+    let expected_uid = current_euid();
+    if meta.uid() != expected_uid {
+        return Err(PodraError::Transport {
+            message: format!(
+                "daemon lockfile {} is owned by uid {} (expected {})",
+                lock_path.display(),
+                meta.uid(),
+                expected_uid
+            ),
+        });
+    }
+
+    loop {
+        // SAFETY: `file.as_raw_fd()` is a valid open descriptor owned by `file`.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(file);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        if err.kind() == std::io::ErrorKind::WouldBlock {
+            return Err(PodraError::Transport {
+                message: format!(
+                    "another podra daemon already owns socket {}",
+                    socket_path.display()
+                ),
+            });
+        }
+        return Err(PodraError::Transport {
+            message: format!(
+                "failed to lock daemon lockfile {}: {err}",
+                lock_path.display()
+            ),
+        });
+    }
+}
+
+fn current_euid() -> u32 {
+    // SAFETY: `geteuid` is thread-safe and has no preconditions.
+    unsafe { libc::geteuid() }
+}
+
+fn verify_peer_credentials(stream: &UnixStream, expected_uid: u32) -> Result<(), PodraError> {
+    let cred = stream.peer_cred().map_err(|err| PodraError::Transport {
+        message: format!("failed to inspect peer credentials: {err}"),
+    })?;
+    if cred.uid() != expected_uid {
+        return Err(PodraError::Transport {
+            message: format!(
+                "unauthorized peer uid {} (expected {})",
+                cred.uid(),
+                expected_uid
+            ),
+        });
+    }
+    Ok(())
 }
 
 async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
@@ -292,14 +485,17 @@ async fn handle_connection(
                             }
                         }
                         item = rx.recv() => {
-                            match item {
-                                Ok(event) => {
-                                    write_frame(&mut write_half, &EventStreamFrame::Event { event: Box::new(event) }).await?;
-                                }
+                            let frame = match item {
+                                Ok(event) => EventStreamFrame::Event { event: Box::new(event) },
                                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                                    write_frame(&mut write_half, &EventStreamFrame::Lagged { skipped }).await?;
+                                    EventStreamFrame::Lagged { skipped }
                                 }
                                 Err(broadcast::error::RecvError::Closed) => break,
+                            };
+                            tokio::select! {
+                                biased;
+                                () = wait_for_shutdown(&mut shutdown) => break,
+                                res = write_frame(&mut write_half, &frame) => res?,
                             }
                         }
                     }
@@ -320,7 +516,40 @@ async fn handle_connection(
             Err(error) => DaemonResponse::Err { error },
         },
     };
-    write_frame(&mut write_half, &response).await
+    match encode_frame(&response) {
+        Ok(encoded) => {
+            if let Err(write_err) = write_encoded_frame(&mut write_half, &encoded).await {
+                compensate_unacknowledged_lease(fleet.as_ref(), &response, "socket write failure")
+                    .await;
+                return Err(write_err);
+            }
+            Ok(())
+        }
+        Err(error @ PodraError::Protocol { .. }) => {
+            compensate_unacknowledged_lease(fleet.as_ref(), &response, "frame size limit").await;
+            write_frame(&mut write_half, &DaemonResponse::Err { error }).await
+        }
+        Err(err) => Err(err),
+    }
+}
+
+async fn compensate_unacknowledged_lease(
+    fleet: &dyn FleetControl,
+    response: &DaemonResponse,
+    reason: &str,
+) {
+    if let DaemonResponse::Ok {
+        payload: DaemonResult::Lease(lease),
+    } = response
+        && let Err(release_err) = fleet.release(&lease.id).await
+    {
+        tracing::warn!(
+            lease_id = %lease.id,
+            reason,
+            error = %release_err,
+            "failed to compensate unacknowledged lease"
+        );
+    }
 }
 
 async fn dispatch_request(
@@ -358,8 +587,10 @@ async fn dispatch_request(
 mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener as StdUnixListener;
+    use std::sync::Mutex;
 
-    use tokio::io::AsyncWriteExt;
+    use async_trait::async_trait;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
     use super::*;
     use crate::config::FleetConfig;
@@ -367,7 +598,11 @@ mod tests {
     use crate::daemon::protocol::MAX_FRAME_BYTES;
     use crate::fleet::Fleet;
     use crate::testing::{FakeDeviceBackend, FakeMemoryProbe};
-    use crate::types::{AcquireRequest, AgentIdentity, DeviceOp, FleetEventKind, Target};
+    use crate::types::{
+        AcquireRequest, AgentIdentity, DeviceId, DeviceKind, DeviceOp, DeviceOpResult,
+        DeviceSnapshot, FleetEvent, FleetEventKind, Lease, LeaseId, SnapshotInfo, SnapshotOp,
+        TakeoverTicket, Target,
+    };
 
     const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -541,11 +776,12 @@ mod tests {
         );
 
         let mut saw_sentinel = false;
-        while !saw_sentinel {
+        let mut saw_closed_for_resync = false;
+        while !saw_sentinel && !saw_closed_for_resync {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             assert!(
                 !remaining.is_zero(),
-                "timed out waiting for post-lag event over daemon subscription"
+                "timed out waiting for post-lag event or resync close over daemon subscription"
             );
             match tokio::time::timeout(remaining, rx.recv()).await {
                 Ok(Ok(ev)) => {
@@ -559,10 +795,39 @@ mod tests {
                 }
                 Ok(Err(broadcast::error::RecvError::Lagged(_))) => {}
                 Ok(Err(broadcast::error::RecvError::Closed)) => {
-                    panic!("subscription channel closed unexpectedly after lag");
+                    // Server-side lag closes the client stream so callers can reconnect & resync.
+                    saw_closed_for_resync = true;
                 }
                 Err(_) => panic!("timed out waiting for post-lag event"),
             }
+        }
+        if saw_closed_for_resync {
+            let mut reconnected = client.subscribe().await.expect("resync subscribe failed");
+            client
+                .exec(
+                    Target::Lease(lease.id.clone()),
+                    DeviceOp::OpenDeepLink {
+                        uri: "podra://after-resync".to_owned(),
+                    },
+                )
+                .await
+                .expect("post-resync exec failed");
+            let ev = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if let Ok(ev) = reconnected.recv().await
+                        && matches!(
+                            ev.kind,
+                            FleetEventKind::AgentActionFinished { ref action, succeeded: true, .. }
+                            if action == "open_deep_link"
+                        )
+                    {
+                        break ev;
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for event on reconnected subscription");
+            assert!(ev.seq > 0);
         }
 
         handle.shutdown().await.expect("daemon shutdown failed");
@@ -601,5 +866,297 @@ mod tests {
         );
 
         let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
+    }
+
+    #[tokio::test]
+    async fn daemon_bind_rejects_symlink_lockfile() {
+        let temp_dir = tempfile::tempdir().expect("failed to create tempdir");
+        let socket_path = temp_dir.path().join("symlink-lock.sock");
+        let target_file = temp_dir.path().join("target.txt");
+        std::fs::write(&target_file, b"keep").expect("write target");
+        std::os::unix::fs::symlink(&target_file, lock_file_path(&socket_path))
+            .expect("create symlink lockfile");
+
+        let fleet = Arc::new(Fleet::with_memory_probe(
+            Arc::new(FakeDeviceBackend::new()),
+            FleetConfig::default(),
+            Arc::new(FakeMemoryProbe::new(16 * GIB)),
+        ));
+        let err = DaemonServer::bind(socket_path, fleet)
+            .err()
+            .expect("symlink lockfile must be rejected");
+        assert!(matches!(err, PodraError::Transport { .. }));
+    }
+
+    #[tokio::test]
+    async fn daemon_compensates_lease_when_client_disconnects_before_reading_response() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let socket_path = temp_dir.path().join("disconnect-compensate.sock");
+        let backend = Arc::new(FakeDeviceBackend::new());
+        let spawn_gate = backend.arm_spawn_gate();
+        let fleet = Arc::new(Fleet::with_memory_probe(
+            Arc::clone(&backend),
+            FleetConfig::default(),
+            Arc::new(FakeMemoryProbe::new(16 * GIB)),
+        ));
+        let handle = DaemonServer::bind(
+            socket_path.clone(),
+            Arc::clone(&fleet) as Arc<dyn FleetControl>,
+        )
+        .expect("bind failed")
+        .spawn();
+
+        let mut stream = UnixStream::connect(&socket_path)
+            .await
+            .expect("connect failed");
+        write_frame(
+            &mut stream,
+            &DaemonRequest::Acquire(AcquireRequest::ephemeral(AgentIdentity::new("ephemeral"))),
+        )
+        .await
+        .expect("write acquire failed");
+
+        tokio::time::timeout(Duration::from_secs(2), spawn_gate.wait_entered())
+            .await
+            .expect("acquire did not enter backend.spawn_clone()");
+
+        // Drop socket while spawn is in flight so the server's response write fails with
+        // BrokenPipe and compensates by releasing the newly committed lease.
+        drop(stream);
+        spawn_gate.release();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if !backend.terminated_devices().is_empty()
+                && fleet.list_devices().await.expect("list_devices").is_empty()
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "server did not compensate lease after client disconnected before reading response"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        handle.shutdown().await.expect("shutdown failed");
+    }
+
+    #[tokio::test]
+    async fn daemon_bind_sets_owner_only_permissions_and_preserves_replaced_socket() {
+        let temp_dir = tempfile::tempdir().expect("failed to create tempdir");
+        let socket_path = temp_dir.path().join("private").join("daemon.sock");
+        let backend = Arc::new(FakeDeviceBackend::new());
+        let fleet = Arc::new(Fleet::with_memory_probe(
+            backend,
+            FleetConfig::default(),
+            Arc::new(FakeMemoryProbe::new(16 * GIB)),
+        ));
+
+        let server = DaemonServer::bind(socket_path.clone(), fleet).expect("bind failed");
+        let dir_mode = std::fs::symlink_metadata(socket_path.parent().expect("parent"))
+            .expect("parent meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700, "newly created socket dir must be 0o700");
+
+        let sock_mode = std::fs::symlink_metadata(&socket_path)
+            .expect("socket meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(sock_mode, 0o600, "bound Unix socket must be 0o600");
+
+        // Even if an external actor replaces the pathname with a new socket inode,
+        // dropping the old server must NOT unlink the replacement socket.
+        std::fs::remove_file(&socket_path).expect("remove original socket");
+        let _replacement =
+            StdUnixListener::bind(&socket_path).expect("bind replacement listener failed");
+        drop(server);
+        assert!(
+            std::fs::symlink_metadata(&socket_path).is_ok(),
+            "old SocketCleanupGuard must not unlink a replaced socket inode"
+        );
+    }
+
+    struct OversizedLeaseFleet {
+        released: Arc<Mutex<Vec<LeaseId>>>,
+    }
+
+    #[async_trait]
+    impl FleetControl for OversizedLeaseFleet {
+        async fn list_devices(&self) -> Result<Vec<DeviceSnapshot>, PodraError> {
+            Ok(Vec::new())
+        }
+
+        async fn acquire(&self, _req: AcquireRequest) -> Result<Lease, PodraError> {
+            Ok(Lease {
+                id: LeaseId::new("oversized-lease-1"),
+                device_id: DeviceId::new("emu-1"),
+                serial: "emulator-5554".to_owned(),
+                kind: DeviceKind::AndroidEmulator,
+                agent: AgentIdentity::new("x".repeat(MAX_FRAME_BYTES)),
+                ephemeral: true,
+                acquired_at_ms: 1,
+                expires_at_ms: 2,
+            })
+        }
+
+        async fn release(&self, lease_id: &LeaseId) -> Result<(), PodraError> {
+            self.released
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(lease_id.clone());
+            Ok(())
+        }
+
+        async fn bind_agent(
+            &self,
+            _agent: AgentIdentity,
+            _device_id: &DeviceId,
+        ) -> Result<Lease, PodraError> {
+            self.acquire(AcquireRequest::ephemeral(AgentIdentity::new("a")))
+                .await
+        }
+
+        async fn pause_for_human(
+            &self,
+            device_id: &DeviceId,
+        ) -> Result<TakeoverTicket, PodraError> {
+            Err(PodraError::DeviceNotFound {
+                device_id: device_id.clone(),
+            })
+        }
+
+        async fn resume_agent(&self, device_id: &DeviceId) -> Result<(), PodraError> {
+            Err(PodraError::DeviceNotFound {
+                device_id: device_id.clone(),
+            })
+        }
+
+        async fn snapshot(
+            &self,
+            _target: Target,
+            _op: SnapshotOp,
+        ) -> Result<SnapshotInfo, PodraError> {
+            Err(PodraError::NoAvailableDevice)
+        }
+
+        async fn exec(&self, _target: Target, _op: DeviceOp) -> Result<DeviceOpResult, PodraError> {
+            Err(PodraError::NoAvailableDevice)
+        }
+
+        async fn subscribe(&self) -> Result<broadcast::Receiver<FleetEvent>, PodraError> {
+            let (_tx, rx) = broadcast::channel(16);
+            Ok(rx)
+        }
+    }
+
+    #[tokio::test]
+    async fn daemon_compensates_and_returns_protocol_error_when_lease_response_exceeds_frame_limit()
+    {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let socket_path = temp_dir.path().join("oversized.sock");
+        let released = Arc::new(Mutex::new(Vec::new()));
+        let fleet = Arc::new(OversizedLeaseFleet {
+            released: Arc::clone(&released),
+        });
+        let handle = DaemonServer::bind(socket_path.clone(), fleet)
+            .expect("bind failed")
+            .spawn();
+
+        let client = DaemonClient::new(socket_path);
+        let err = client
+            .acquire(AcquireRequest::ephemeral(AgentIdentity::new("small")))
+            .await
+            .expect_err("oversized lease response must fail with Protocol error");
+        assert!(
+            matches!(err, PodraError::Protocol { .. }),
+            "expected Protocol error, got {err:?}"
+        );
+        let released_ids = released
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(released_ids, vec![LeaseId::new("oversized-lease-1")]);
+
+        handle.shutdown().await.expect("shutdown failed");
+    }
+
+    #[tokio::test]
+    async fn daemon_client_closes_subscription_on_server_lagged_frame() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let socket_path = temp_dir.path().join("mock-lag.sock");
+        let listener = UnixListener::bind(&socket_path).expect("bind mock");
+
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let (read_half, mut write_half) = stream.into_split();
+            let mut reader = BufReader::new(read_half);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.expect("read subscribe");
+            write_frame(
+                &mut write_half,
+                &DaemonResponse::Ok {
+                    payload: DaemonResult::Subscribed,
+                },
+            )
+            .await
+            .expect("write ack");
+            write_frame(&mut write_half, &EventStreamFrame::Lagged { skipped: 5 })
+                .await
+                .expect("write lagged");
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+
+        let client = DaemonClient::new(socket_path);
+        let mut rx = client.subscribe().await.expect("subscribe failed");
+        let recv_res = tokio::time::timeout(Duration::from_millis(500), rx.recv())
+            .await
+            .expect("client must surface server-side Lagged frame promptly");
+        assert_eq!(recv_res, Err(broadcast::error::RecvError::Closed));
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn daemon_client_closes_socket_when_receivers_drop_mid_partial_frame() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let socket_path = temp_dir.path().join("mock-partial.sock");
+        let listener = UnixListener::bind(&socket_path).expect("bind mock");
+
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let (mut read_half, mut write_half) = stream.into_split();
+            let mut req_buf = [0u8; 64];
+            let _ = read_half.read(&mut req_buf).await;
+            write_frame(
+                &mut write_half,
+                &DaemonResponse::Ok {
+                    payload: DaemonResult::Subscribed,
+                },
+            )
+            .await
+            .expect("write ack");
+            // Send a partial frame prefix with no newline terminator.
+            write_half
+                .write_all(b"{\"frame\":")
+                .await
+                .expect("write partial prefix");
+            write_half.flush().await.expect("flush partial prefix");
+            let mut eof_buf = [0u8; 16];
+            let bytes = read_half.read(&mut eof_buf).await.expect("read eof");
+            assert_eq!(bytes, 0, "expected client to close socket on receiver drop");
+        });
+
+        let client = DaemonClient::new(socket_path);
+        let rx = client.subscribe().await.expect("subscribe failed");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        drop(rx);
+
+        tokio::time::timeout(Duration::from_secs(1), server_task)
+            .await
+            .expect("client must close socket even mid-partial-frame when all receivers drop")
+            .expect("server task panicked");
     }
 }

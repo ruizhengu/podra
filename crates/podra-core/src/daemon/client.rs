@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::BufReader;
 use tokio::net::UnixStream;
 use tokio::sync::broadcast;
 
@@ -229,40 +229,33 @@ impl FleetControl for DaemonClient {
         tokio::spawn(async move {
             // Keep write_half alive for the duration of the subscription stream.
             let _keep_write_open = write_half;
+            let no_receivers = wait_for_no_receivers(&tx);
+            tokio::pin!(no_receivers);
             loop {
                 if tx.receiver_count() == 0 {
                     break;
                 }
-                // `fill_buf` is cancel-safe: cancelling it keeps buffered bytes inside `BufReader`.
-                let has_data = tokio::select! {
+                let frame_res = tokio::select! {
                     biased;
-                    () = tokio::time::sleep(SUBSCRIBER_LIVENESS_POLL) => {
-                        continue;
-                    }
-                    buf_res = reader.fill_buf() => match buf_res {
-                        Ok([]) => false,
-                        Ok(_) => true,
-                        Err(err) => {
-                            tracing::debug!(error = %err, "daemon event stream read failed");
-                            false
-                        }
-                    }
+                    () = &mut no_receivers => break,
+                    res = read_frame::<_, EventStreamFrame>(&mut reader) => res,
                 };
-                if !has_data {
-                    break;
-                }
 
-                match read_frame::<_, EventStreamFrame>(&mut reader).await {
+                match frame_res {
                     Ok(Some(EventStreamFrame::Event { event })) => {
                         if tx.send(*event).is_err() {
                             break;
                         }
                     }
                     Ok(Some(EventStreamFrame::Lagged { skipped })) => {
-                        tracing::warn!(skipped, "daemon event stream lagged on server");
-                        if tx.receiver_count() == 0 {
-                            break;
-                        }
+                        // `broadcast::Receiver<FleetEvent>` cannot synthesize a remote `Lagged`
+                        // error without fabricating events, so close the stream to surface the
+                        // discontinuity explicitly and let callers reconnect and resynchronize.
+                        tracing::warn!(
+                            skipped,
+                            "daemon event stream lagged on server; closing subscription for resync"
+                        );
+                        break;
                     }
                     Ok(None) => break,
                     Err(err) => {
@@ -274,5 +267,11 @@ impl FleetControl for DaemonClient {
         });
 
         Ok(rx)
+    }
+}
+
+async fn wait_for_no_receivers(tx: &broadcast::Sender<FleetEvent>) {
+    while tx.receiver_count() > 0 {
+        tokio::time::sleep(SUBSCRIBER_LIVENESS_POLL).await;
     }
 }

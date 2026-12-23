@@ -84,12 +84,8 @@ pub(super) enum EventStreamFrame {
     Lagged { skipped: u64 },
 }
 
-/// Serializes `value` as a single newline-delimited JSON frame and flushes the stream.
-pub(super) async fn write_frame<W, T>(writer: &mut W, value: &T) -> Result<(), PodraError>
-where
-    W: AsyncWrite + Unpin,
-    T: Serialize,
-{
+/// Serializes `value` into a bounded newline-delimited JSON frame buffer.
+pub(super) fn encode_frame<T: Serialize>(value: &T) -> Result<Vec<u8>, PodraError> {
     let mut encoded = serde_json::to_vec(value).map_err(|err| PodraError::Protocol {
         message: format!("failed to serialize frame: {err}"),
     })?;
@@ -103,8 +99,16 @@ where
         });
     }
     encoded.push(b'\n');
+    Ok(encoded)
+}
+
+/// Writes an already-encoded frame buffer and flushes the stream.
+pub(super) async fn write_encoded_frame<W>(writer: &mut W, encoded: &[u8]) -> Result<(), PodraError>
+where
+    W: AsyncWrite + Unpin,
+{
     writer
-        .write_all(&encoded)
+        .write_all(encoded)
         .await
         .map_err(|err| PodraError::Transport {
             message: format!("socket write failed: {err}"),
@@ -113,6 +117,16 @@ where
         message: format!("socket flush failed: {err}"),
     })?;
     Ok(())
+}
+
+/// Serializes `value` as a single newline-delimited JSON frame and flushes the stream.
+pub(super) async fn write_frame<W, T>(writer: &mut W, value: &T) -> Result<(), PodraError>
+where
+    W: AsyncWrite + Unpin,
+    T: Serialize,
+{
+    let encoded = encode_frame(value)?;
+    write_encoded_frame(writer, &encoded).await
 }
 
 /// Reads a single bounded newline-delimited JSON frame. Returns `Ok(None)` on clean EOF.
@@ -137,11 +151,19 @@ where
         return Ok(None);
     }
 
-    if buf.ends_with(b"\n") {
-        buf.pop();
-        if buf.ends_with(b"\r") {
-            buf.pop();
+    if !buf.ends_with(b"\n") {
+        if buf.len() > MAX_FRAME_BYTES {
+            return Err(PodraError::Protocol {
+                message: format!("frame exceeded maximum size of {MAX_FRAME_BYTES} bytes"),
+            });
         }
+        return Err(PodraError::Protocol {
+            message: "unterminated JSON frame before EOF".to_owned(),
+        });
+    }
+    buf.pop();
+    if buf.ends_with(b"\r") {
+        buf.pop();
     }
 
     if buf.len() > MAX_FRAME_BYTES {
@@ -228,6 +250,12 @@ mod tests {
         let err = read_frame::<_, DaemonRequest>(&mut bad_reader)
             .await
             .expect_err("malformed json must fail");
+        assert!(matches!(err, PodraError::Protocol { .. }));
+
+        let mut unterminated = BufReader::new(&b"{\"frame\":\"lagged\",\"skipped\":1}"[..]);
+        let err = read_frame::<_, EventStreamFrame>(&mut unterminated)
+            .await
+            .expect_err("unterminated JSON at EOF must fail");
         assert!(matches!(err, PodraError::Protocol { .. }));
     }
 
