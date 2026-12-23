@@ -45,6 +45,8 @@ pub struct DiscoveredDevice {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CloneSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<DeviceKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avd_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_level: Option<u32>,

@@ -71,6 +71,30 @@ pub enum PodraError {
         message: String,
     },
 
+    #[error(
+        "Android SDK license `{license_id}` requires explicit consent (sha256: {license_sha256}, url: {license_url})"
+    )]
+    EulaConsentRequired {
+        license_id: String,
+        license_url: String,
+        license_sha256: String,
+        reason: String,
+    },
+
+    #[error("checksum mismatch for {artifact} ({algorithm}): expected {expected}, got {actual}")]
+    ChecksumMismatch {
+        artifact: String,
+        algorithm: String,
+        expected: String,
+        actual: String,
+    },
+
+    #[error("unsafe archive entry path in {archive}: {entry}")]
+    InvalidArchivePath { archive: String, entry: String },
+
+    #[error("SDK bootstrap error: {message}")]
+    SdkBootstrap { message: String },
+
     #[error("backend error: {message}")]
     Backend { message: String },
 
