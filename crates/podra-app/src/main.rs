@@ -1,55 +1,164 @@
 #![deny(clippy::all)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
-use gpui::{
-    App, Bounds, Context, SharedString, Window, WindowBounds, WindowOptions, div, prelude::*, px,
-    rgb, size,
-};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use gpui::{App, Bounds, WindowBounds, WindowOptions, prelude::*, px, size};
 use gpui_platform::application;
-use podra_core::FleetConfig;
+use podra_app::store::AppStore;
+use podra_app::ui::PodraWorkstation;
+use podra_app::video::{FakeFrameSource, FrameSource, ScrcpyConfig, ScrcpyFrameSource};
+use podra_core::testing::{FakeDeviceBackend, FakeMemoryProbe};
+use podra_core::{
+    AcquireRequest, AgentIdentity, DaemonClient, DeviceOp, Fleet, FleetConfig, FleetControl,
+    MemoryProbe, SnapshotOp, SystemMemoryProbe, Target,
+};
 
-struct PodraWorkstation {
-    socket_path: SharedString,
-}
-
-impl Render for PodraWorkstation {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .bg(rgb(0x0b0b0d))
-            .text_color(rgb(0xf4f4f5))
-            .justify_center()
-            .items_center()
-            .gap_2()
-            .child("Podra Workstation")
-            .child(
-                div()
-                    .text_color(rgb(0x71717a))
-                    .child(format!("daemon: {}", self.socket_path)),
-            )
-    }
-}
+const GIB: u64 = 1024 * 1024 * 1024;
 
 fn main() {
-    let config = FleetConfig::default();
-    let socket_path: SharedString = config.socket_path.display().to_string().into();
+    let args: Vec<String> = std::env::args().collect();
+    let demo_mode = args.iter().any(|a| a == "--demo");
+    let custom_socket = args
+        .windows(2)
+        .find(|w| w[0] == "--socket")
+        .map(|w| PathBuf::from(&w[1]));
 
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("failed to initialize Podra async runtime: {err}");
+            return;
+        }
+    };
+
+    let (fleet, frame_source, initial_store, socket_label): (
+        Arc<dyn FleetControl>,
+        Arc<dyn FrameSource>,
+        AppStore,
+        String,
+    ) = if demo_mode {
+        rt.block_on(build_demo_state())
+    } else {
+        let socket_path = custom_socket.unwrap_or_else(|| FleetConfig::default().socket_path);
+        let label = socket_path.display().to_string();
+        let client: Arc<dyn FleetControl> = Arc::new(DaemonClient::new(socket_path));
+        let available = SystemMemoryProbe.available_bytes();
+        let mut store = AppStore::new(48 * GIB, available);
+        match rt.block_on(client.list_devices()) {
+            Ok(devices) => {
+                store.daemon_connected = true;
+                store.sync_devices(devices);
+            }
+            Err(_) => {
+                store.daemon_connected = false;
+                store.status_banner =
+                    Some("Daemon offline — run `podra daemon` or launch with `--demo`".to_owned());
+            }
+        }
+        let video: Arc<dyn FrameSource> = Arc::new(ScrcpyFrameSource::new(ScrcpyConfig::default()));
+        (client, video, store, label)
+    };
+
+    let rt_handle = rt.handle().clone();
     application().run(move |cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(1440.0), px(900.0)), cx);
+        let fleet_for_win = Arc::clone(&fleet);
+        let video_for_win = Arc::clone(&frame_source);
+        let store_for_win = initial_store.clone();
+        let label_for_win = socket_label.clone();
+        let rt_for_win = rt_handle.clone();
+
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
             },
             move |_, cx| {
-                cx.new(|_| PodraWorkstation {
-                    socket_path: socket_path.clone(),
+                cx.new(|cx| {
+                    let mut view = PodraWorkstation::new(
+                        fleet_for_win,
+                        video_for_win,
+                        rt_for_win,
+                        store_for_win,
+                        label_for_win,
+                    );
+                    view.start_event_loop(cx);
+                    view
                 })
             },
         )
         .detach_and_log_err(cx);
         cx.activate(true);
     });
+}
+
+async fn build_demo_state() -> (
+    Arc<dyn FleetControl>,
+    Arc<dyn FrameSource>,
+    AppStore,
+    String,
+) {
+    let backend = Arc::new(FakeDeviceBackend::new());
+    backend.add_usb_device("usb-pixel-8", "Pixel 8 Pro", "USB8PRO", Some(35));
+
+    let fleet = Arc::new(Fleet::with_memory_probe(
+        backend,
+        FleetConfig::default(),
+        Arc::new(FakeMemoryProbe::new(34 * GIB)),
+    ));
+
+    let mut store = AppStore::new(48 * GIB, 34 * GIB);
+    let mut rx = fleet.subscribe().await.ok();
+
+    if let Ok(lease1) = fleet
+        .acquire(AcquireRequest::ephemeral(
+            AgentIdentity::new("Agent 1").with_worktree("claude / fix-auth"),
+        ))
+        .await
+    {
+        let _ = fleet
+            .snapshot(
+                Target::Lease(lease1.id.clone()),
+                SnapshotOp::Save {
+                    name: "logged_in".to_owned(),
+                },
+            )
+            .await;
+        let _ = fleet
+            .exec(
+                Target::Lease(lease1.id),
+                DeviceOp::AppInstall {
+                    apk_path: "debug.apk".to_owned(),
+                },
+            )
+            .await;
+    }
+
+    let _ = fleet
+        .acquire(AcquireRequest::ephemeral(
+            AgentIdentity::new("Agent 2").with_worktree("codex / checkout"),
+        ))
+        .await;
+
+    if let Ok(devices) = fleet.list_devices().await {
+        store.sync_devices(devices);
+    }
+    if let Some(ref mut events) = rx {
+        while let Ok(ev) = events.try_recv() {
+            store.apply_event(ev);
+        }
+    }
+
+    (
+        fleet as Arc<dyn FleetControl>,
+        Arc::new(FakeFrameSource::new()) as Arc<dyn FrameSource>,
+        store,
+        "demo (in-process)".to_owned(),
+    )
 }

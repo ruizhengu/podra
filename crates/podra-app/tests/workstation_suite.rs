@@ -1,0 +1,241 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use podra_app::store::{ActionEntryState, AgentStatus, AppStore};
+use podra_app::video::{
+    FakeFrameSource, FrameSource, InputEvent, QualityTier, ScrcpyConfig, ScrcpyFrameSource,
+    StreamTarget, encode_scrcpy_control_packet,
+};
+use podra_core::testing::{FakeDeviceBackend, FakeMemoryProbe};
+use podra_core::{
+    AcquireRequest, AgentIdentity, DeviceId, DeviceOp, Fleet, FleetConfig, FleetControl, Target,
+};
+
+const GIB: u64 = 1024 * 1024 * 1024;
+
+#[tokio::test]
+async fn app_store_tracks_fleet_lifecycle_parked_takeover_and_usb_promotion() {
+    let backend = Arc::new(FakeDeviceBackend::new());
+    backend.add_usb_device("usb-pixel-8", "Pixel 8 Pro", "USB001", Some(35));
+    let fleet = Arc::new(Fleet::with_memory_probe(
+        backend,
+        FleetConfig::default(),
+        Arc::new(FakeMemoryProbe::new(34 * GIB)),
+    ));
+
+    let mut rx = fleet.subscribe().await.expect("subscribe");
+    let mut store = AppStore::new(48 * GIB, 34 * GIB);
+    store.sync_devices(fleet.list_devices().await.expect("initial list"));
+
+    assert_eq!(store.ram_summary(), "14.0 / 48 GB");
+    assert_eq!(store.wall_devices().len(), 0);
+    assert_eq!(store.idle_usb_devices().len(), 1);
+
+    // Acquire an ephemeral clone -> appears on wall and in agent rail.
+    let lease = fleet
+        .acquire(AcquireRequest::ephemeral(
+            AgentIdentity::new("Agent 1").with_worktree("claude / fix-auth"),
+        ))
+        .await
+        .expect("acquire");
+    drain_events(&mut rx, &mut store);
+    assert_eq!(store.wall_devices().len(), 1);
+    assert_eq!(store.agents.len(), 1);
+    assert_eq!(store.agents[0].status, AgentStatus::Active);
+
+    // Pause for human -> parked MCP app_install surfaces in AgentStatus::Paused.
+    fleet
+        .pause_for_human(&lease.device_id)
+        .await
+        .expect("pause");
+    drain_events(&mut rx, &mut store);
+    assert_eq!(store.active_takeover_device(), Some(&lease.device_id));
+
+    let fleet_for_exec = Arc::clone(&fleet);
+    let lease_for_exec = lease.id.clone();
+    let parked_task = tokio::spawn(async move {
+        fleet_for_exec
+            .exec(
+                Target::Lease(lease_for_exec),
+                DeviceOp::AppInstall {
+                    apk_path: "/tmp/debug.apk".to_owned(),
+                },
+            )
+            .await
+    });
+
+    // Wait until AgentActionParked arrives and updates AppStore.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let ev = tokio::time::timeout_at(deadline, rx.recv())
+            .await
+            .expect("timed out waiting for parked event")
+            .expect("channel open");
+        store.apply_event(ev);
+        if matches!(
+            store.agents[0].status,
+            AgentStatus::Paused {
+                parked_calls: 1,
+                ..
+            }
+        ) {
+            break;
+        }
+    }
+    assert_eq!(
+        store.agents[0].status,
+        AgentStatus::Paused {
+            parked_calls: 1,
+            last_parked_action: Some("app_install".to_owned()),
+        }
+    );
+
+    // Hand back to agent -> parked call completes and status resets to Active.
+    fleet.resume_agent(&lease.device_id).await.expect("resume");
+    parked_task
+        .await
+        .expect("join parked")
+        .expect("parked exec should succeed");
+    drain_events(&mut rx, &mut store);
+    assert_eq!(store.active_takeover_device(), None);
+    assert_eq!(store.agents[0].status, AgentStatus::Active);
+    assert!(
+        store.agents[0]
+            .recent_actions
+            .iter()
+            .any(|a| a.action == "app_install" && a.state == ActionEntryState::Succeeded)
+    );
+
+    // Binding the idle USB phone promotes it out of the idle USB strip onto the wall.
+    fleet
+        .bind_agent(
+            AgentIdentity::new("Agent 2").with_worktree("usb-debug"),
+            &DeviceId::new("usb-pixel-8"),
+        )
+        .await
+        .expect("bind usb");
+    drain_events(&mut rx, &mut store);
+    assert_eq!(store.idle_usb_devices().len(), 0);
+    assert_eq!(store.wall_devices().len(), 2);
+
+    // Releasing ephemeral clone removes it from the wall.
+    fleet.release(&lease.id).await.expect("release");
+    drain_events(&mut rx, &mut store);
+    assert_eq!(store.wall_devices().len(), 1);
+}
+
+#[tokio::test]
+async fn frame_source_mailbox_backpressure_quality_pin_and_input_routing() {
+    let source = FakeFrameSource::new();
+    let handle = source
+        .attach(
+            StreamTarget {
+                device_id: DeviceId::new("emu-1"),
+                serial: "emulator-5554".to_owned(),
+            },
+            QualityTier::Grid540p15,
+        )
+        .await
+        .expect("attach");
+
+    // Push multiple frames faster than UI consumes -> mailbox keeps only latest frame.
+    let _ = source.push_frame(&handle.stream_id, 540, 1200).expect("f2");
+    let seq3 = source.push_frame(&handle.stream_id, 540, 1200).expect("f3");
+    let latest = handle.frames.borrow().clone().expect("frame present");
+    assert_eq!(latest.seq, seq3);
+
+    // Quality transition pins previous frame (no black flash) while updating tier.
+    source
+        .set_quality(&handle.stream_id, QualityTier::Focus1080p60)
+        .await
+        .expect("set_quality");
+    assert_eq!(
+        source.stream_quality(&handle.stream_id),
+        Some(QualityTier::Focus1080p60)
+    );
+    assert_eq!(
+        handle.frames.borrow().as_ref().map(|f| f.seq),
+        Some(seq3),
+        "previous frame must stay pinned across quality switch"
+    );
+
+    // Input forwarding records events and rejects after detach.
+    let tap = InputEvent::TouchDown {
+        x_norm: 0.5,
+        y_norm: 0.25,
+        screen_width: 1080,
+        screen_height: 2400,
+    };
+    source
+        .send_input(&handle.stream_id, tap.clone())
+        .await
+        .expect("send_input");
+    assert_eq!(source.recorded_inputs().len(), 1);
+    assert_eq!(source.recorded_inputs()[0].1, tap);
+
+    source.detach(&handle.stream_id).await.expect("detach");
+    assert_eq!(source.active_stream_count(), 0);
+    assert!(source.send_input(&handle.stream_id, tap).await.is_err());
+}
+
+#[test]
+fn scrcpy_wire_packet_encoding_and_zero_jdk_server_args() {
+    let source = ScrcpyFrameSource::new(ScrcpyConfig::default());
+    let args = source.build_server_launch_args(QualityTier::Grid540p15, 0x1a2b_3c4d);
+    assert!(args.contains(&"app_process".to_owned()));
+    assert!(args.contains(&"max_size=540".to_owned()));
+    assert!(args.contains(&"max_fps=15".to_owned()));
+    assert!(args.contains(&"video_codec=h264".to_owned()));
+    assert!(args.contains(&"control=true".to_owned()));
+    assert!(args.contains(&"scid=1a2b3c4d".to_owned()));
+
+    // TouchDown -> single 32-byte scrcpy INJECT_TOUCH_EVENT packet.
+    let touch_pkts = encode_scrcpy_control_packet(&InputEvent::TouchDown {
+        x_norm: 0.5,
+        y_norm: 0.25,
+        screen_width: 1080,
+        screen_height: 2400,
+    });
+    assert_eq!(touch_pkts.len(), 1);
+    assert_eq!(touch_pkts[0].len(), 32);
+    assert_eq!(touch_pkts[0][0], 2); // INJECT_TOUCH_EVENT
+    assert_eq!(touch_pkts[0][1], 0); // ACTION_DOWN
+    let x = i32::from_be_bytes([
+        touch_pkts[0][10],
+        touch_pkts[0][11],
+        touch_pkts[0][12],
+        touch_pkts[0][13],
+    ]);
+    let y = i32::from_be_bytes([
+        touch_pkts[0][14],
+        touch_pkts[0][15],
+        touch_pkts[0][16],
+        touch_pkts[0][17],
+    ]);
+    assert_eq!(x, 540);
+    assert_eq!(y, 600);
+
+    // KeyPress -> 2 packets (ACTION_DOWN + ACTION_UP), 14 bytes each.
+    let key_pkts = encode_scrcpy_control_packet(&InputEvent::KeyPress { android_keycode: 4 });
+    assert_eq!(key_pkts.len(), 2);
+    assert_eq!(key_pkts[0].len(), 14);
+    assert_eq!(key_pkts[0][1], 0);
+    assert_eq!(key_pkts[1][1], 1);
+
+    // Text -> type 1 + 4-byte length + UTF-8 payload.
+    let text_pkts = encode_scrcpy_control_packet(&InputEvent::Text {
+        text: "123456".to_owned(),
+    });
+    assert_eq!(text_pkts.len(), 1);
+    assert_eq!(text_pkts[0][0], 1);
+    assert_eq!(&text_pkts[0][5..], b"123456");
+}
+
+fn drain_events(
+    rx: &mut tokio::sync::broadcast::Receiver<podra_core::FleetEvent>,
+    store: &mut AppStore,
+) {
+    while let Ok(ev) = rx.try_recv() {
+        store.apply_event(ev);
+    }
+}

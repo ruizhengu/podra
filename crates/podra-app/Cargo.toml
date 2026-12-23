@@ -18,6 +18,10 @@ default = ["runtime-shaders"]
 runtime-shaders = ["gpui_platform/runtime_shaders"]
 
 [dependencies]
+async-trait.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
 podra-core.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
