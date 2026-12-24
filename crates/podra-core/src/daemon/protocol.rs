@@ -51,6 +51,10 @@ pub(super) enum DaemonRequest {
     ResumeAgent {
         device_id: DeviceId,
     },
+    ResumeTakeover {
+        device_id: DeviceId,
+        takeover_id: u64,
+    },
     Snapshot {
         target: Target,
         op: SnapshotOp,

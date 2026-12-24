@@ -498,6 +498,10 @@ pub struct TakeoverTicket {
     pub paused_lease_id: LeaseId,
     pub agent: AgentIdentity,
     pub since_ms: u64,
+    /// Monotonic identifier for this specific takeover transition so compensation can resume
+    /// only the exact takeover it created.
+    #[serde(default)]
+    pub takeover_id: u64,
 }
 
 /// Monotonically sequenced control-plane audit event.

@@ -1,8 +1,11 @@
 use std::collections::HashSet;
+use std::future::Future;
 use std::os::unix::net::UnixListener as StdUnixListener;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -11,7 +14,8 @@ use podra_core::{
     AcquireRequest, AgentIdentity, CloneSpec, DaemonClient, DaemonHandle, DaemonServer,
     DeviceBackend, DeviceHandle, DeviceId, DeviceKind, DeviceOp, DeviceOpResult, DeviceSpec,
     DeviceState, DiscoveredDevice, Fleet, FleetConfig, FleetControl, FleetEvent, FleetEventKind,
-    HealthState, LeaseId, MemoryProbe, PodraError, SnapshotInfo, SnapshotOp, SpawnedDevice, Target,
+    HealthState, Lease, LeaseId, MemoryProbe, PodraError, SnapshotInfo, SnapshotOp, SpawnedDevice,
+    TakeoverTicket, Target,
     types::{
         MAX_AGENT_NAME_BYTES, MAX_AGENT_SESSION_ID_BYTES, MAX_AGENT_WORKTREE_BYTES,
         MAX_MANAGED_DEVICES, MAX_METADATA_FIELD_BYTES, MAX_SNAPSHOTS_PER_DEVICE,
@@ -19,7 +23,7 @@ use podra_core::{
 };
 use tempfile::TempDir;
 use tokio::net::UnixStream;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{Notify, broadcast, watch};
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -3177,9 +3181,106 @@ async fn daemon_snapshot_save_enforces_per_device_snapshot_cap() {
     harness.shutdown().await;
 }
 
+/// Signals a [`Notify`] the first time an inner future returns `Poll::Pending`, letting tests
+/// deterministically confirm a `FleetControl` call has registered in `Fleet`'s FIFO `op_lock`
+/// queue without adding sleep races or test hooks in production code.
+struct NotifyOnFirstPending<F> {
+    inner: Pin<Box<F>>,
+    notify: Arc<Notify>,
+    signaled: bool,
+}
+
+impl<F: Future> Future for NotifyOnFirstPending<F> {
+    type Output = F::Output;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let res = self.inner.as_mut().poll(cx);
+        if res.is_pending() && !self.signaled {
+            self.signaled = true;
+            self.notify.notify_waiters();
+        }
+        res
+    }
+}
+
+struct QueueObservingFleet {
+    inner: Arc<dyn FleetControl>,
+    pause_queued: Arc<Notify>,
+    exec_queued: Arc<Notify>,
+}
+
+#[async_trait]
+impl FleetControl for QueueObservingFleet {
+    async fn list_devices(&self) -> Result<Vec<podra_core::DeviceSnapshot>, PodraError> {
+        self.inner.list_devices().await
+    }
+
+    async fn acquire(&self, req: AcquireRequest) -> Result<Lease, PodraError> {
+        self.inner.acquire(req).await
+    }
+
+    async fn release(&self, lease_id: &LeaseId) -> Result<(), PodraError> {
+        self.inner.release(lease_id).await
+    }
+
+    async fn bind_agent(
+        &self,
+        agent: AgentIdentity,
+        device_id: &DeviceId,
+    ) -> Result<Lease, PodraError> {
+        self.inner.bind_agent(agent, device_id).await
+    }
+
+    async fn pause_for_human(&self, device_id: &DeviceId) -> Result<TakeoverTicket, PodraError> {
+        NotifyOnFirstPending {
+            inner: Box::pin(self.inner.pause_for_human(device_id)),
+            notify: Arc::clone(&self.pause_queued),
+            signaled: false,
+        }
+        .await
+    }
+
+    async fn resume_agent(&self, device_id: &DeviceId) -> Result<(), PodraError> {
+        self.inner.resume_agent(device_id).await
+    }
+
+    async fn resume_takeover(
+        &self,
+        device_id: &DeviceId,
+        takeover_id: u64,
+    ) -> Result<(), PodraError> {
+        self.inner.resume_takeover(device_id, takeover_id).await
+    }
+
+    async fn snapshot(&self, target: Target, op: SnapshotOp) -> Result<SnapshotInfo, PodraError> {
+        self.inner.snapshot(target, op).await
+    }
+
+    async fn exec(&self, target: Target, op: DeviceOp) -> Result<DeviceOpResult, PodraError> {
+        // Only signal `exec_queued` for Op 2 (`UiTree`) so Op 1 (`Screenshot`) cannot cross-wake
+        // Op 2's queue-entry waiter if polled after marking backend entry.
+        if matches!(op, DeviceOp::UiTree) {
+            NotifyOnFirstPending {
+                inner: Box::pin(self.inner.exec(target, op)),
+                notify: Arc::clone(&self.exec_queued),
+                signaled: false,
+            }
+            .await
+        } else {
+            self.inner.exec(target, op).await
+        }
+    }
+
+    async fn subscribe(&self) -> Result<broadcast::Receiver<FleetEvent>, PodraError> {
+        self.inner.subscribe().await
+    }
+}
+
 async fn scenario_takeover_timeout_starts_when_parked_not_while_waiting_on_op_lock(
     control: Arc<dyn FleetControl>,
     backend: Arc<FakeDeviceBackend>,
+    pause_queued: Arc<Notify>,
+    exec_queued: Arc<Notify>,
 ) {
     // takeover_wait_timeout is 150ms. Op 1 holds op_lock for 180ms (> takeover_wait_timeout),
     // pause_for_human queues in FIFO slot 1 behind Op 1, and Op 2 queues in FIFO slot 2 behind
@@ -3205,21 +3306,31 @@ async fn scenario_takeover_timeout_starts_when_parked_not_while_waiting_on_op_lo
         .await
         .expect("op1 did not enter backend");
 
-    // Queue pause_for_human ahead of Op 2. tokio's mutex admits waiters in the order they arrive,
-    // and the daemon variant needs a few runtime turns to deliver the request, so yield briefly.
-    // Should the pause ever lose that race, Op 2 would finish before the takeover starts and the
-    // parked-event assertion below would fail instead of passing vacuously.
+    // Wait for explicit proof that pause_for_human has registered in Fleet's FIFO op_lock queue
+    // before launching Op 2, eliminating any race between daemon connection tasks.
+    let pause_entered_queue = pause_queued.notified();
+    tokio::pin!(pause_entered_queue);
+    pause_entered_queue.as_mut().enable();
     let ctrl_pause = Arc::clone(&control);
     let dev_id = lease.device_id.clone();
     let pause_task = tokio::spawn(async move { ctrl_pause.pause_for_human(&dev_id).await });
-    tokio::time::sleep(Duration::from_millis(25)).await;
+    tokio::time::timeout(Duration::from_secs(2), pause_entered_queue)
+        .await
+        .expect("pause_for_human did not enter op_lock queue");
     assert!(!pause_task.is_finished());
 
-    // Queue Op 2 behind pause_for_human and hold Op 1 longer than takeover_wait_timeout (180ms > 150ms).
+    // Queue Op 2 behind pause_for_human, confirm it has entered the queue, then hold Op 1 longer
+    // than takeover_wait_timeout (180ms > 150ms).
+    let op2_entered_queue = exec_queued.notified();
+    tokio::pin!(op2_entered_queue);
+    op2_entered_queue.as_mut().enable();
     let ctrl_2 = Arc::clone(&control);
     let lease_2 = lease.id.clone();
     let op2_task =
         tokio::spawn(async move { ctrl_2.exec(Target::Lease(lease_2), DeviceOp::UiTree).await });
+    tokio::time::timeout(Duration::from_secs(2), op2_entered_queue)
+        .await
+        .expect("op2 did not enter op_lock queue");
     tokio::time::sleep(Duration::from_millis(180)).await;
     assert!(!op2_task.is_finished());
 
@@ -3279,9 +3390,18 @@ async fn in_process_takeover_timeout_starts_when_parked_not_while_waiting_on_op_
         ..Default::default()
     };
     let harness = InProcessHarness::with_config(16 * GIB, config);
+    let pause_queued = Arc::new(Notify::new());
+    let exec_queued = Arc::new(Notify::new());
+    let observing = Arc::new(QueueObservingFleet {
+        inner: harness.control(),
+        pause_queued: Arc::clone(&pause_queued),
+        exec_queued: Arc::clone(&exec_queued),
+    });
     scenario_takeover_timeout_starts_when_parked_not_while_waiting_on_op_lock(
-        harness.control(),
+        observing,
         Arc::clone(&harness.backend),
+        pause_queued,
+        exec_queued,
     )
     .await;
 }
@@ -3292,13 +3412,29 @@ async fn daemon_takeover_timeout_starts_when_parked_not_while_waiting_on_op_lock
         takeover_wait_timeout: Duration::from_millis(150),
         ..Default::default()
     };
-    let harness = DaemonHarness::with_config(16 * GIB, config);
+    let (fleet, backend, _mem) = build_test_fleet(16 * GIB, config);
+    let pause_queued = Arc::new(Notify::new());
+    let exec_queued = Arc::new(Notify::new());
+    let observing = Arc::new(QueueObservingFleet {
+        inner: Arc::clone(&fleet) as Arc<dyn FleetControl>,
+        pause_queued: Arc::clone(&pause_queued),
+        exec_queued: Arc::clone(&exec_queued),
+    });
+    let temp_dir = TempDir::new().expect("failed to create tempdir for daemon socket");
+    let socket_path = temp_dir.path().join("daemon.sock");
+    let server = DaemonServer::bind(socket_path.clone(), observing)
+        .expect("DaemonServer::bind failed")
+        .spawn();
+    let client = Arc::new(DaemonClient::new(socket_path));
+
     scenario_takeover_timeout_starts_when_parked_not_while_waiting_on_op_lock(
-        harness.client(),
-        Arc::clone(&harness.backend),
+        client,
+        backend,
+        pause_queued,
+        exec_queued,
     )
     .await;
-    harness.shutdown().await;
+    server.shutdown().await.expect("daemon shutdown failed");
 }
 
 /// A discovered emulator as a backend reports it in `discover`.
@@ -3359,36 +3495,47 @@ async fn scenario_refresh_devices_preserves_op_serialization_and_rejects_stale_s
         .await
         .expect("refresh re-add failed");
 
-    // 2. Attempting to bind B on the reconnected device must wait on the preserved op_lock
-    //    until A's in-flight snapshot finishes!
-    let binding = Arc::clone(&control);
-    let dev_id_b = dev_id.clone();
-    let mut bind_task_b = tokio::spawn(async move {
-        binding
-            .bind_agent(AgentIdentity::new("agent-b"), &dev_id_b)
-            .await
-    });
+    // 2. While A still holds the previous generation's op_lock, Fleet defers re-admission of
+    //    the replacement instance so no new operation or stale retry can share the old lock.
+    let listed_while_in_flight = control.list_devices().await.expect("list_devices failed");
     assert!(
-        tokio::time::timeout(Duration::from_millis(30), &mut bind_task_b)
-            .await
-            .is_err(),
-        "bind_agent on reconnected device must wait for in-flight op from previous generation"
+        listed_while_in_flight.is_empty(),
+        "re-admission of a detached device must be deferred while its previous op_lock is held"
+    );
+    let bind_while_held = control
+        .bind_agent(AgentIdentity::new("agent-b"), &dev_id)
+        .await
+        .expect_err("bind_agent must not admit replacement while old op_lock is still held");
+    assert_eq!(
+        bind_while_held,
+        PodraError::DeviceNotFound {
+            device_id: dev_id.clone(),
+        }
     );
 
     // 3. Release A's snapshot: because the old backend instance was replaced, A cleanly fails
-    //    with DeviceNotFound instead of mutating the replacement, B now binds, and the reconnected
-    //    device's fresh snapshot inventory stays intact!
+    //    with DeviceNotFound instead of mutating the replacement. Once A releases the old op_lock,
+    //    the next refresh admits the replacement with its fresh snapshot inventory and B binds it.
     snap_gate.release();
     let snap_a_err = snap_task_a
         .await
         .expect("snap A panicked")
         .expect_err("stale snapshot for replaced device instance must return DeviceNotFound");
-    assert_eq!(snap_a_err, PodraError::DeviceNotFound { device_id: dev_id });
-    tokio::time::timeout(Duration::from_secs(2), bind_task_b)
+    assert_eq!(
+        snap_a_err,
+        PodraError::DeviceNotFound {
+            device_id: dev_id.clone(),
+        }
+    );
+
+    server_fleet
+        .refresh_devices()
         .await
-        .expect("bind B did not unblock after A finished")
-        .expect("bind B panicked")
-        .expect("bind B failed");
+        .expect("refresh after op_lock release failed");
+    control
+        .bind_agent(AgentIdentity::new("agent-b"), &dev_id)
+        .await
+        .expect("bind B failed after replacement was admitted");
 
     let listed = control.list_devices().await.expect("list_devices failed");
     assert_eq!(listed.len(), 1);
@@ -4019,6 +4166,13 @@ async fn scenario_stale_backend_snapshot_result_cannot_overwrite_a_reconnected_d
         .expect("the backend reports the stale snapshot as saved");
     assert_eq!(stale.snapshots, vec!["stale_from_a".to_owned()]);
 
+    // Re-admission was deferred while the old op_lock was held; once A releases it,
+    // the next refresh admits the replacement with its fresh snapshot list intact.
+    server_fleet
+        .refresh_devices()
+        .await
+        .expect("refresh after op_lock release failed");
+
     let listed = control.list_devices().await.expect("list_devices failed");
     assert_eq!(listed.len(), 1);
     assert_eq!(
@@ -4136,6 +4290,265 @@ async fn in_process_recovery_retry_does_not_reach_a_replaced_device() {
 async fn daemon_recovery_retry_does_not_reach_a_replaced_device() {
     let harness = DaemonHarness::new(16 * GIB);
     scenario_recovery_retry_does_not_reach_a_replaced_device(
+        harness.client(),
+        &harness.backend,
+        &harness.fleet,
+    )
+    .await;
+    harness.shutdown().await;
+}
+
+async fn scenario_resume_takeover_ignores_superseded_takeover_id(control: Arc<dyn FleetControl>) {
+    let lease = control
+        .acquire(AcquireRequest::ephemeral(AgentIdentity::new("agent")))
+        .await
+        .expect("acquire failed");
+
+    let ticket_a = control
+        .pause_for_human(&lease.device_id)
+        .await
+        .expect("pause A failed");
+    assert!(ticket_a.takeover_id > 0);
+
+    control
+        .resume_takeover(&lease.device_id, ticket_a.takeover_id)
+        .await
+        .expect("resume_takeover matching A must succeed");
+
+    let ticket_b = control
+        .pause_for_human(&lease.device_id)
+        .await
+        .expect("pause B failed");
+    assert!(ticket_b.takeover_id > ticket_a.takeover_id);
+
+    // A stale compensation call carrying ticket A's generation must fail with NotInHumanTakeover
+    // and leave takeover B active.
+    let stale_err = control
+        .resume_takeover(&lease.device_id, ticket_a.takeover_id)
+        .await
+        .expect_err("stale takeover_id must not resume newer takeover B");
+    assert_eq!(
+        stale_err,
+        PodraError::NotInHumanTakeover {
+            device_id: lease.device_id.clone(),
+        }
+    );
+
+    let devices = control.list_devices().await.expect("list_devices failed");
+    assert!(
+        matches!(devices[0].state, DeviceState::HumanTakeover { .. }),
+        "takeover B must remain active after stale resume_takeover(A)"
+    );
+
+    control
+        .resume_takeover(&lease.device_id, ticket_b.takeover_id)
+        .await
+        .expect("resume_takeover matching B must succeed");
+    let devices = control.list_devices().await.expect("list_devices failed");
+    assert!(matches!(devices[0].state, DeviceState::AgentBound { .. }));
+}
+
+#[tokio::test]
+async fn in_process_resume_takeover_ignores_superseded_takeover_id() {
+    let harness = InProcessHarness::new(16 * GIB);
+    scenario_resume_takeover_ignores_superseded_takeover_id(harness.control()).await;
+}
+
+#[tokio::test]
+async fn daemon_resume_takeover_ignores_superseded_takeover_id() {
+    let harness = DaemonHarness::new(16 * GIB);
+    scenario_resume_takeover_ignores_superseded_takeover_id(harness.client()).await;
+    harness.shutdown().await;
+}
+
+async fn scenario_refresh_detaches_before_capacity_check_and_preserves_excluded_ports(
+    control: Arc<dyn FleetControl>,
+    backend: &FakeDeviceBackend,
+    server_fleet: &Fleet<FakeDeviceBackend>,
+) {
+    // 1. Fill inventory to MAX_MANAGED_DEVICES.
+    for idx in 0..MAX_MANAGED_DEVICES {
+        backend.add_usb_device(
+            DeviceId::new(format!("usb-cap-{idx:03}")),
+            format!("Phone {idx}"),
+            format!("SER-{idx:03}"),
+            Some(35),
+        );
+    }
+    server_fleet
+        .refresh_devices()
+        .await
+        .expect("initial capacity refresh failed");
+    assert_eq!(
+        control.list_devices().await.expect("list").len(),
+        MAX_MANAGED_DEVICES
+    );
+
+    // 2. Unplug device 0 and connect a replacement before a single refresh: detachment runs first,
+    //    so the replacement is admitted in that same refresh without exceeding MAX_MANAGED_DEVICES.
+    assert!(backend.remove_discovered_device(&DeviceId::new("usb-cap-000")));
+    let replacement_id = DeviceId::new("usb-cap-replacement");
+    backend.add_usb_device(replacement_id.clone(), "Replacement", "SER-REP", Some(35));
+    server_fleet
+        .refresh_devices()
+        .await
+        .expect("swap refresh failed");
+
+    let devices = control.list_devices().await.expect("list");
+    assert_eq!(devices.len(), MAX_MANAGED_DEVICES);
+    assert!(
+        devices.iter().any(|d| d.id == replacement_id),
+        "replacement device must be admitted in the same refresh that detaches the old device"
+    );
+
+    // 3. Capacity-exclusion port preservation: replace one USB slot with an ephemeral clone
+    //    (5554/8554) so inventory is still at MAX_MANAGED_DEVICES, then discover an overflow
+    //    emulator also occupying 5554/8554. Releasing the ephemeral clone frees a slot WITHOUT
+    //    refreshing; the next ephemeral acquire MUST avoid 5554/8554 while overflow_id exists.
+    assert!(backend.remove_discovered_device(&DeviceId::new("usb-cap-001")));
+    server_fleet
+        .refresh_devices()
+        .await
+        .expect("refresh after removing usb-cap-001 failed");
+    let cap_clone = control
+        .acquire(AcquireRequest::ephemeral(AgentIdentity::new("cap-holder")))
+        .await
+        .expect("acquire cap-holder failed");
+    assert_eq!(cap_clone.serial, "emulator-5554");
+    assert_eq!(
+        control.list_devices().await.expect("list").len(),
+        MAX_MANAGED_DEVICES
+    );
+
+    let overflow_id = DeviceId::new("emu-over-cap");
+    backend.add_discovered_device(DiscoveredDevice {
+        handle: DeviceHandle {
+            id: overflow_id.clone(),
+            kind: DeviceKind::AndroidEmulator,
+            serial: "emulator-5554".to_owned(),
+            console_port: Some(5554),
+            grpc_port: Some(8554),
+        },
+        name: "OverCap".to_owned(),
+        api_level: Some(35),
+        snapshots: Vec::new(),
+    });
+    server_fleet
+        .refresh_devices()
+        .await
+        .expect("overflow refresh failed");
+    assert!(
+        !control
+            .list_devices()
+            .await
+            .expect("list")
+            .iter()
+            .any(|d| d.id == overflow_id),
+        "overflow device must be excluded at MAX_MANAGED_DEVICES"
+    );
+
+    // Release cap_clone without refreshing: 5554/8554 must stay reserved for excluded overflow_id.
+    control
+        .release(&cap_clone.id)
+        .await
+        .expect("release cap_clone failed");
+    let lease_avoiding_overflow = control
+        .acquire(AcquireRequest::ephemeral(AgentIdentity::new("post-cap")))
+        .await
+        .expect("acquire post-cap failed");
+    assert_ne!(
+        lease_avoiding_overflow.serial, "emulator-5554",
+        "ports (5554/8554) of capacity-excluded device must remain reserved"
+    );
+    control
+        .release(&lease_avoiding_overflow.id)
+        .await
+        .expect("release post-cap failed");
+
+    // 4. Invalid-metadata exclusion port preservation: remove overflow_id and add an emulator
+    //    with oversized metadata on 5556/8556; a new clone must avoid 5556/8556.
+    assert!(backend.remove_discovered_device(&overflow_id));
+    assert!(backend.remove_discovered_device(&DeviceId::new("usb-cap-002")));
+    let oversized_id = DeviceId::new("emu-oversized-meta");
+    backend.add_discovered_device(DiscoveredDevice {
+        handle: DeviceHandle {
+            id: oversized_id.clone(),
+            kind: DeviceKind::AndroidEmulator,
+            serial: "emulator-5556".to_owned(),
+            console_port: Some(5556),
+            grpc_port: Some(8556),
+        },
+        name: "x".repeat(MAX_METADATA_FIELD_BYTES + 1),
+        api_level: Some(35),
+        snapshots: Vec::new(),
+    });
+    server_fleet
+        .refresh_devices()
+        .await
+        .expect("oversized metadata refresh failed");
+
+    let lease_a = control
+        .acquire(AcquireRequest::ephemeral(AgentIdentity::new("clone-a")))
+        .await
+        .expect("acquire clone-a failed");
+    assert_eq!(
+        lease_a.serial, "emulator-5554",
+        "once capacity-excluded overflow_id disappeared, 5554/8554 must become reusable"
+    );
+    let lease_a2 = control
+        .acquire(AcquireRequest::ephemeral(AgentIdentity::new("clone-a2")))
+        .await
+        .expect("acquire clone-a2 failed");
+    assert_ne!(
+        lease_a2.serial, "emulator-5556",
+        "excluded oversized-metadata device ports (5556/8556) must remain reserved"
+    );
+
+    // 5. Once the oversized-metadata device disappears from discovery, 5556/8556 is reusable too.
+    assert!(backend.remove_discovered_device(&oversized_id));
+    server_fleet
+        .refresh_devices()
+        .await
+        .expect("cleanup refresh failed");
+    control
+        .release(&lease_a.id)
+        .await
+        .expect("release clone-a failed");
+    control
+        .release(&lease_a2.id)
+        .await
+        .expect("release clone-a2 failed");
+
+    let lease_b = control
+        .acquire(AcquireRequest::ephemeral(AgentIdentity::new("clone-b")))
+        .await
+        .expect("acquire clone-b failed");
+    let lease_c = control
+        .acquire(AcquireRequest::ephemeral(AgentIdentity::new("clone-c")))
+        .await
+        .expect("acquire clone-c failed");
+    let serials = HashSet::from([lease_b.serial, lease_c.serial]);
+    assert!(
+        serials.contains("emulator-5554") && serials.contains("emulator-5556"),
+        "ports from removed excluded devices must be released once discovery confirms absence: {serials:?}"
+    );
+}
+
+#[tokio::test]
+async fn in_process_refresh_detaches_before_capacity_check_and_preserves_excluded_ports() {
+    let harness = InProcessHarness::new(64 * GIB);
+    scenario_refresh_detaches_before_capacity_check_and_preserves_excluded_ports(
+        harness.control(),
+        &harness.backend,
+        &harness.fleet,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn daemon_refresh_detaches_before_capacity_check_and_preserves_excluded_ports() {
+    let harness = DaemonHarness::new(64 * GIB);
+    scenario_refresh_detaches_before_capacity_check_and_preserves_excluded_ports(
         harness.client(),
         &harness.backend,
         &harness.fleet,

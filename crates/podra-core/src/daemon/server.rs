@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{Notify, broadcast, watch};
 use tokio::task::JoinSet;
 
 use crate::daemon::auth::{DaemonAuth, LeaseOwnership, Principal};
@@ -24,37 +24,49 @@ use crate::daemon::trust::{
 use crate::daemon::{SOCKET_DIR_MODE, SOCKET_FILE_MODE};
 use crate::error::PodraError;
 use crate::fleet::FleetControl;
-use crate::types::{DeviceId, LeaseId};
+use crate::types::{DeviceId, DeviceState, FleetEventKind, LeaseId};
 
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 /// Attempts made inline, while the failed connection is still being handled.
 const COMPENSATION_IMMEDIATE_ATTEMPTS: usize = 3;
 const COMPENSATION_BACKOFF: Duration = Duration::from_millis(15);
+/// Per-attempt timeout so one stalled release/resume cannot starve later queued compensations.
+const COMPENSATION_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
 /// Background attempts are spaced by this interval and bounded by
 /// `COMPENSATION_MAX_BACKGROUND_ATTEMPTS`, so a follow-up that keeps failing is not retried forever.
 const COMPENSATION_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 const COMPENSATION_MAX_BACKGROUND_ATTEMPTS: u32 = 5;
 
+/// Minimum per-item timeout during shutdown flush so each queued item gets a fair slice.
+const SHUTDOWN_COMPENSATION_MIN_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(50);
+
 /// Follow-up that undoes a committed state change whose response never reached the client.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PendingCompensation {
     ReleaseLease(LeaseId),
-    ResumeTakeover(DeviceId),
+    ResumeTakeover {
+        device_id: DeviceId,
+        takeover_id: u64,
+    },
 }
 
 #[derive(Debug, Clone)]
 struct QueuedCompensation {
     action: PendingCompensation,
     background_attempts: u32,
+    /// True while the originating connection is actively running inline attempts; cleared on
+    /// exit or cancellation via [`InlineCompensationGuard`] so background/shutdown flushes pick
+    /// up any interrupted attempt without double-running while inline attempts are active.
+    in_flight_inline: bool,
 }
 
 struct ServerContext {
     fleet: Arc<dyn FleetControl>,
     auth: Option<Arc<DaemonAuth>>,
     lease_owners: LeaseOwnership,
-    /// Follow-ups waiting for a background retry. An entry stays here until it is resolved, so a
-    /// retry that is abandoned part-way loses nothing.
+    /// Follow-ups waiting for completion or background retry. An entry is recorded BEFORE any
+    /// interruptible inline `.await` and stays here until resolved, so shutdown abort loses nothing.
     pending_compensations: StdMutex<Vec<QueuedCompensation>>,
     /// Set while a background retry is running, so follow-ups are never retried concurrently.
     compensation_retry_running: AtomicBool,
@@ -72,6 +84,19 @@ impl Drop for CompensationRetryRunning<'_> {
     }
 }
 
+/// Clears `in_flight_inline` when inline compensation returns or is aborted on shutdown so the
+/// shutdown flush and background retry loop immediately see the unresolved item.
+struct InlineCompensationGuard<'a> {
+    ctx: &'a ServerContext,
+    action: PendingCompensation,
+}
+
+impl Drop for InlineCompensationGuard<'_> {
+    fn drop(&mut self) {
+        self.ctx.clear_inline_in_flight(&self.action);
+    }
+}
+
 impl ServerContext {
     fn lock_pending_compensations(&self) -> std::sync::MutexGuard<'_, Vec<QueuedCompensation>> {
         self.pending_compensations
@@ -79,15 +104,32 @@ impl ServerContext {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn queue_compensation(&self, action: PendingCompensation) {
+    fn queue_compensation(&self, action: PendingCompensation, in_flight_inline: bool) {
         self.lock_pending_compensations().push(QueuedCompensation {
             action,
             background_attempts: 0,
+            in_flight_inline,
         });
+    }
+
+    fn clear_inline_in_flight(&self, action: &PendingCompensation) {
+        if let Some(queued) = self
+            .lock_pending_compensations()
+            .iter_mut()
+            .find(|queued| queued.action == *action)
+        {
+            queued.in_flight_inline = false;
+        }
     }
 
     fn pending_compensations(&self) -> Vec<QueuedCompensation> {
         self.lock_pending_compensations().clone()
+    }
+
+    fn has_ready_pending_compensations(&self) -> bool {
+        self.lock_pending_compensations()
+            .iter()
+            .any(|queued| !queued.in_flight_inline)
     }
 
     fn has_pending_compensations(&self) -> bool {
@@ -99,25 +141,42 @@ impl ServerContext {
             .retain(|queued| queued.action != *action);
     }
 
-    /// Gives every queued follow-up one more attempt, unless a flush is already running.
+    /// Gives every ready queued follow-up one bounded attempt, unless a flush is already running.
     ///
     /// A flush works through a snapshot of the queue and removes a follow-up only once it is
     /// resolved, so being dropped part-way (as at shutdown) leaves every unresolved follow-up
     /// queued for a later flush.
-    async fn flush_pending_compensations(&self) {
+    async fn flush_pending_compensations(&self, attempt_timeout: Duration) {
         if self.compensation_retry_running.swap(true, Ordering::AcqRel) {
             return;
         }
         let _running = CompensationRetryRunning(self);
 
         for item in self.pending_compensations() {
+            if item.in_flight_inline {
+                continue;
+            }
             // The budget is checked before the attempt, so a budget of zero means no background attempt.
             if item.background_attempts >= COMPENSATION_MAX_BACKGROUND_ATTEMPTS {
                 self.give_up(&item.action, item.background_attempts);
                 continue;
             }
             let attempts = item.background_attempts + 1;
-            if self.try_compensate_once(&item.action).await {
+            let resolved =
+                match tokio::time::timeout(attempt_timeout, self.try_compensate_once(&item.action))
+                    .await
+                {
+                    Ok(resolved) => resolved,
+                    Err(_) => {
+                        tracing::warn!(
+                            action = ?item.action,
+                            timeout_ms = attempt_timeout.as_millis(),
+                            "background compensation attempt timed out"
+                        );
+                        false
+                    }
+                };
+            if resolved {
                 self.remove_compensation(&item.action);
             } else if attempts < COMPENSATION_MAX_BACKGROUND_ATTEMPTS {
                 self.record_background_attempt(&item.action, attempts);
@@ -144,7 +203,7 @@ impl ServerContext {
             PendingCompensation::ReleaseLease(_) => {
                 "the lease stays held until `reap_expired_leases` reclaims it"
             }
-            PendingCompensation::ResumeTakeover(_) => {
+            PendingCompensation::ResumeTakeover { .. } => {
                 "the device stays paused until a human calls `resume_agent`"
             }
         };
@@ -172,18 +231,24 @@ impl ServerContext {
                     }
                 }
             }
-            PendingCompensation::ResumeTakeover(device_id) => {
-                match self.fleet.resume_agent(device_id).await {
-                    Ok(())
-                    | Err(
-                        PodraError::NotInHumanTakeover { .. } | PodraError::DeviceNotFound { .. },
-                    ) => true,
-                    Err(err) => {
-                        tracing::warn!(%device_id, error = %err, "compensating takeover resume failed");
-                        false
-                    }
+            PendingCompensation::ResumeTakeover {
+                device_id,
+                takeover_id,
+            } => match self.fleet.resume_takeover(device_id, *takeover_id).await {
+                Ok(())
+                | Err(PodraError::NotInHumanTakeover { .. } | PodraError::DeviceNotFound { .. }) => {
+                    true
                 }
-            }
+                Err(err) => {
+                    tracing::warn!(
+                        %device_id,
+                        takeover_id,
+                        error = %err,
+                        "compensating takeover resume failed"
+                    );
+                    false
+                }
+            },
         }
     }
 
@@ -199,19 +264,29 @@ impl ServerContext {
     }
 
     /// Undoes a state change that was committed but whose response could not be delivered, so the
-    /// caller is never left without the receipt it would need to undo it itself. A transient
-    /// teardown failure is retried inline; anything still unresolved is queued for a bounded
-    /// number of background retries.
+    /// caller is never left without the receipt it would need to undo it itself.
+    ///
+    /// The obligation is queued BEFORE any interruptible `.await` so a shutdown abort during
+    /// inline attempts still leaves the action queued for the final shutdown flush and logging.
     async fn compensate_response(&self, response: &DaemonResponse, reason: &str) {
         let action = match response {
             DaemonResponse::Ok {
                 payload: DaemonResult::Lease(lease),
             } => PendingCompensation::ReleaseLease(lease.id.clone()),
-            // Nobody received the takeover ticket, so no operator can be holding the device.
+            // Nobody received the takeover ticket, so no operator can be holding this takeover.
             DaemonResponse::Ok {
                 payload: DaemonResult::Takeover(ticket),
-            } => PendingCompensation::ResumeTakeover(ticket.device_id.clone()),
+            } => PendingCompensation::ResumeTakeover {
+                device_id: ticket.device_id.clone(),
+                takeover_id: ticket.takeover_id,
+            },
             _ => return,
+        };
+
+        self.queue_compensation(action.clone(), true);
+        let _inline_guard = InlineCompensationGuard {
+            ctx: self,
+            action: action.clone(),
         };
 
         for attempt in 0..COMPENSATION_IMMEDIATE_ATTEMPTS {
@@ -220,7 +295,14 @@ impl ServerContext {
                     COMPENSATION_BACKOFF.saturating_mul(u32::try_from(attempt).unwrap_or(1));
                 tokio::time::sleep(delay).await;
             }
-            if self.try_compensate_once(&action).await {
+            let resolved = tokio::time::timeout(
+                COMPENSATION_ATTEMPT_TIMEOUT,
+                self.try_compensate_once(&action),
+            )
+            .await
+            .unwrap_or(false);
+            if resolved {
+                self.remove_compensation(&action);
                 return;
             }
         }
@@ -228,9 +310,8 @@ impl ServerContext {
         tracing::warn!(
             ?action,
             reason,
-            "immediate compensation exhausted retries; queueing background retry"
+            "immediate compensation exhausted retries; leaving queued for background retry"
         );
-        self.queue_compensation(action);
     }
 }
 
@@ -449,8 +530,35 @@ impl DaemonServer {
             pending_compensations: StdMutex::new(Vec::new()),
             compensation_retry_running: AtomicBool::new(false),
         });
+        // When token auth is enabled, subscribe to Fleet's lifecycle events so expired or
+        // detached leases are retired from `lease_owners` even without client `list_devices` calls.
+        let mut auth_events_rx = if ctx.auth.is_some() {
+            ctx.fleet.subscribe().await.ok()
+        } else {
+            None
+        };
         let expected_uid = current_euid();
         let mut connections: JoinSet<()> = JoinSet::new();
+        let reconcile_notify = Arc::new(Notify::new());
+        if auth_events_rx.is_some() {
+            let ctx = Arc::clone(&ctx);
+            let notify = Arc::clone(&reconcile_notify);
+            let mut reconcile_shutdown = shutdown.clone();
+            connections.spawn(async move {
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = wait_for_shutdown(&mut reconcile_shutdown) => break,
+                        () = notify.notified() => {
+                            let snapshot_gen = ctx.lease_owners.snapshot_gen();
+                            if let Ok(devices) = ctx.fleet.list_devices().await {
+                                ctx.lease_owners.prune_to_devices(&devices, snapshot_gen);
+                            }
+                        }
+                    }
+                }
+            });
+        }
         // Deadline of the next background retry. `None` fires as soon as a follow-up is queued,
         // and each flush pushes the deadline a full interval out so retries stay spaced.
         let mut next_compensation_retry: Option<tokio::time::Instant> = None;
@@ -470,15 +578,40 @@ impl DaemonServer {
                     }
                 }
                 Some(_) = connections.join_next(), if !connections.is_empty() => {}
+                event_res = async {
+                    match auth_events_rx.as_mut() {
+                        Some(rx) => Some(rx.recv().await),
+                        None => std::future::pending().await,
+                    }
+                }, if auth_events_rx.is_some() => {
+                    match event_res {
+                        Some(Ok(event)) if matches!(
+                            event.kind,
+                            FleetEventKind::LeaseChanged {
+                                state: DeviceState::Idle,
+                                ..
+                            } | FleetEventKind::DeviceRemoved { .. }
+                        ) => {
+                            reconcile_notify.notify_one();
+                        }
+                        Some(Err(broadcast::error::RecvError::Lagged(_))) => {
+                            reconcile_notify.notify_one();
+                        }
+                        Some(Err(broadcast::error::RecvError::Closed)) => {
+                            auth_events_rx = None;
+                        }
+                        _ => {}
+                    }
+                }
                 _ = tokio::time::sleep_until(
                     next_compensation_retry.unwrap_or_else(tokio::time::Instant::now),
-                ), if ctx.has_pending_compensations() => {
+                ), if ctx.has_ready_pending_compensations() => {
                     next_compensation_retry = Some(
                         tokio::time::Instant::now() + COMPENSATION_RETRY_INTERVAL,
                     );
                     let ctx = Arc::clone(&ctx);
                     connections.spawn(async move {
-                        ctx.flush_pending_compensations().await;
+                        ctx.flush_pending_compensations(COMPENSATION_ATTEMPT_TIMEOUT).await;
                     });
                 }
                 accepted = listener.accept() => {
@@ -523,9 +656,19 @@ impl DaemonServer {
         }
 
         // Follow-ups still queued after draining get one last attempt before the socket goes away.
+        // Split the shutdown budget across queued items so one hung item cannot starve later ones.
         if ctx.has_pending_compensations() {
-            let _ = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, ctx.flush_pending_compensations())
-                .await;
+            let pending_count = ctx.pending_compensations().len().max(1);
+            let per_attempt = SHUTDOWN_DRAIN_TIMEOUT
+                .checked_div(u32::try_from(pending_count).unwrap_or(u32::MAX))
+                .unwrap_or(SHUTDOWN_DRAIN_TIMEOUT)
+                .min(COMPENSATION_ATTEMPT_TIMEOUT)
+                .max(SHUTDOWN_COMPENSATION_MIN_ATTEMPT_TIMEOUT);
+            let _ = tokio::time::timeout(
+                SHUTDOWN_DRAIN_TIMEOUT,
+                ctx.flush_pending_compensations(per_attempt),
+            )
+            .await;
         }
         let unresolved = ctx.pending_compensations();
         if !unresolved.is_empty() {
@@ -785,8 +928,11 @@ async fn dispatch_request(
     let fleet = ctx.fleet.as_ref();
     match request {
         DaemonRequest::ListDevices => {
+            // Capture the ownership generation BEFORE reading Fleet inventory so concurrent
+            // Acquire/BindAgent grants committed during this call are never pruned.
+            let snapshot_gen = ctx.lease_owners.snapshot_gen();
             let mut devices = fleet.list_devices().await?;
-            ctx.lease_owners.prune_to_devices(&devices);
+            ctx.lease_owners.prune_to_devices(&devices, snapshot_gen);
             if let Some(p) = principal {
                 for dev in &mut devices {
                     ctx.lease_owners.redact_state(p, &mut dev.state);
@@ -821,6 +967,13 @@ async fn dispatch_request(
         )),
         DaemonRequest::ResumeAgent { device_id } => {
             fleet.resume_agent(&device_id).await?;
+            Ok(DaemonResult::Unit)
+        }
+        DaemonRequest::ResumeTakeover {
+            device_id,
+            takeover_id,
+        } => {
+            fleet.resume_takeover(&device_id, takeover_id).await?;
             Ok(DaemonResult::Unit)
         }
         DaemonRequest::Snapshot { target, op } => {
@@ -1295,6 +1448,14 @@ mod tests {
             })
         }
 
+        async fn resume_takeover(
+            &self,
+            device_id: &DeviceId,
+            _takeover_id: u64,
+        ) -> Result<(), PodraError> {
+            self.resume_agent(device_id).await
+        }
+
         async fn snapshot(
             &self,
             _target: Target,
@@ -1545,6 +1706,18 @@ mod tests {
             .expect("bind must refuse a private dir nested under a shared one");
         assert!(matches!(err, PodraError::Transport { .. }), "{err:?}");
 
+        // A symlink inside a shared writable directory pointing at a private directory is also
+        // replaceable along the named path even though the resolved target is private.
+        let private_target = temp_dir.path().join("private-target");
+        std::fs::create_dir(&private_target).expect("mkdir private-target");
+        std::fs::set_permissions(&private_target, Permissions::from_mode(0o700)).expect("chmod");
+        let alias = shared_parent.join("alias");
+        std::os::unix::fs::symlink(&private_target, &alias).expect("symlink alias");
+        let err = DaemonServer::bind(alias.join("daemon.sock"), fleet())
+            .err()
+            .expect("bind must refuse a symlink inside a shared writable directory");
+        assert!(matches!(err, PodraError::Transport { .. }), "{err:?}");
+
         // A directory that merely exists keeps working (for example a `~/.podra` created by
         // another tool with the default umask).
         let existing = temp_dir.path().join("existing");
@@ -1597,6 +1770,16 @@ mod tests {
         let in_nested_dir = nested.join("daemon.sock");
         let nested_dir_listener = bind_mock_listener(&in_nested_dir, 0o600);
 
+        // Private socket reached through a symlink living inside a shared writable directory.
+        let private_target = temp_dir.path().join("private-target");
+        std::fs::create_dir(&private_target).expect("mkdir private-target");
+        std::fs::set_permissions(&private_target, Permissions::from_mode(0o700)).expect("chmod");
+        let target_sock = private_target.join("daemon.sock");
+        let alias_listener = bind_mock_listener(&target_sock, 0o600);
+        let shared_alias = shared.join("alias");
+        std::os::unix::fs::symlink(&private_target, &shared_alias).expect("symlink alias");
+        let via_shared_alias = shared_alias.join("daemon.sock");
+
         // A client that skipped one of these checks would reach the mock listener behind it and
         // then wait indefinitely for a reply, so every refusal is bounded in time.
         for path in [
@@ -1605,6 +1788,7 @@ mod tests {
             &group_readable,
             &in_shared_dir,
             &in_nested_dir,
+            &via_shared_alias,
         ] {
             let outcome = tokio::time::timeout(
                 Duration::from_secs(2),
@@ -1634,6 +1818,7 @@ mod tests {
             group_readable_listener,
             shared_dir_listener,
             nested_dir_listener,
+            alias_listener,
         ] {
             assert!(
                 tokio::time::timeout(Duration::from_millis(50), listener.accept())
@@ -1916,6 +2101,14 @@ mod tests {
             self.inner.resume_agent(device_id).await
         }
 
+        async fn resume_takeover(
+            &self,
+            device_id: &DeviceId,
+            takeover_id: u64,
+        ) -> Result<(), PodraError> {
+            self.inner.resume_takeover(device_id, takeover_id).await
+        }
+
         async fn snapshot(
             &self,
             target: Target,
@@ -2115,5 +2308,813 @@ mod tests {
         );
 
         handle.shutdown().await.expect("shutdown failed");
+    }
+
+    /// Default-forwarding trait for test wrappers so each test only overrides the methods it hooks.
+    #[async_trait]
+    trait DelegatingFleetControl: Send + Sync {
+        fn inner(&self) -> &dyn FleetControl;
+
+        async fn list_devices(&self) -> Result<Vec<DeviceSnapshot>, PodraError> {
+            self.inner().list_devices().await
+        }
+        async fn acquire(&self, req: AcquireRequest) -> Result<Lease, PodraError> {
+            self.inner().acquire(req).await
+        }
+        async fn release(&self, lease_id: &LeaseId) -> Result<(), PodraError> {
+            self.inner().release(lease_id).await
+        }
+        async fn bind_agent(
+            &self,
+            agent: AgentIdentity,
+            device_id: &DeviceId,
+        ) -> Result<Lease, PodraError> {
+            self.inner().bind_agent(agent, device_id).await
+        }
+        async fn pause_for_human(
+            &self,
+            device_id: &DeviceId,
+        ) -> Result<TakeoverTicket, PodraError> {
+            self.inner().pause_for_human(device_id).await
+        }
+        async fn resume_agent(&self, device_id: &DeviceId) -> Result<(), PodraError> {
+            self.inner().resume_agent(device_id).await
+        }
+        async fn resume_takeover(
+            &self,
+            device_id: &DeviceId,
+            takeover_id: u64,
+        ) -> Result<(), PodraError> {
+            self.inner().resume_takeover(device_id, takeover_id).await
+        }
+        async fn snapshot(
+            &self,
+            target: Target,
+            op: SnapshotOp,
+        ) -> Result<SnapshotInfo, PodraError> {
+            self.inner().snapshot(target, op).await
+        }
+        async fn exec(&self, target: Target, op: DeviceOp) -> Result<DeviceOpResult, PodraError> {
+            self.inner().exec(target, op).await
+        }
+        async fn subscribe(&self) -> Result<broadcast::Receiver<FleetEvent>, PodraError> {
+            self.inner().subscribe().await
+        }
+    }
+
+    struct WrappedFleet<T>(T);
+
+    #[async_trait]
+    impl<T: DelegatingFleetControl> FleetControl for WrappedFleet<T> {
+        async fn list_devices(&self) -> Result<Vec<DeviceSnapshot>, PodraError> {
+            self.0.list_devices().await
+        }
+        async fn acquire(&self, req: AcquireRequest) -> Result<Lease, PodraError> {
+            self.0.acquire(req).await
+        }
+        async fn release(&self, lease_id: &LeaseId) -> Result<(), PodraError> {
+            self.0.release(lease_id).await
+        }
+        async fn bind_agent(
+            &self,
+            agent: AgentIdentity,
+            device_id: &DeviceId,
+        ) -> Result<Lease, PodraError> {
+            self.0.bind_agent(agent, device_id).await
+        }
+        async fn pause_for_human(
+            &self,
+            device_id: &DeviceId,
+        ) -> Result<TakeoverTicket, PodraError> {
+            self.0.pause_for_human(device_id).await
+        }
+        async fn resume_agent(&self, device_id: &DeviceId) -> Result<(), PodraError> {
+            self.0.resume_agent(device_id).await
+        }
+        async fn resume_takeover(
+            &self,
+            device_id: &DeviceId,
+            takeover_id: u64,
+        ) -> Result<(), PodraError> {
+            self.0.resume_takeover(device_id, takeover_id).await
+        }
+        async fn snapshot(
+            &self,
+            target: Target,
+            op: SnapshotOp,
+        ) -> Result<SnapshotInfo, PodraError> {
+            self.0.snapshot(target, op).await
+        }
+        async fn exec(&self, target: Target, op: DeviceOp) -> Result<DeviceOpResult, PodraError> {
+            self.0.exec(target, op).await
+        }
+        async fn subscribe(&self) -> Result<broadcast::Receiver<FleetEvent>, PodraError> {
+            self.0.subscribe().await
+        }
+    }
+
+    /// Parameterized test wrapper that gates each `acquire` reply individually so the test can
+    /// enqueue undelivered compensations in deterministic FIFO order, then applies a controlled
+    /// release policy to exercise background and shutdown compensation timeouts at the public
+    /// `DaemonServer` seam.
+    #[derive(Clone, Copy)]
+    enum CompensationReleasePolicy {
+        /// Lease 0 holds Flush #1 on `release_barrier_bg` while Lease 1 and Lease 2 finish all
+        /// inline attempts and queue behind it; releasing Lease 0 lets Flush #2 deterministically
+        /// see `[Lease 1 (ready), Lease 2 (ready)]`, where Lease 1 hangs and Lease 2 succeeds.
+        BarrierThenHangSecondBackground,
+        /// Hang inline attempt 1 on every lease so shutdown aborts both inline tasks, then keep
+        /// hanging Lease 0 during shutdown final flush while letting Lease 1 succeed.
+        HangInlineThenHangFirstShutdown,
+    }
+
+    struct SequencedCompensationFleet {
+        inner: Arc<dyn FleetControl>,
+        policy: CompensationReleasePolicy,
+        acquire_entered: Arc<Notify>,
+        acquire_release_gates: Vec<Arc<Notify>>,
+        barrier_bg_entered: Arc<Notify>,
+        release_barrier_bg: Arc<Notify>,
+        acquired_order: Arc<StdMutex<Vec<LeaseId>>>,
+        release_counts: Arc<StdMutex<std::collections::HashMap<LeaseId, usize>>>,
+    }
+
+    #[async_trait]
+    impl DelegatingFleetControl for SequencedCompensationFleet {
+        fn inner(&self) -> &dyn FleetControl {
+            self.inner.as_ref()
+        }
+
+        async fn acquire(&self, req: AcquireRequest) -> Result<Lease, PodraError> {
+            let lease = self.inner.acquire(req).await?;
+            let idx = {
+                let mut order = self
+                    .acquired_order
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                order.push(lease.id.clone());
+                order.len() - 1
+            };
+            self.acquire_entered.notify_waiters();
+            self.acquire_release_gates[idx].notified().await;
+            Ok(lease)
+        }
+
+        async fn release(&self, lease_id: &LeaseId) -> Result<(), PodraError> {
+            let attempt = {
+                let mut counts = self
+                    .release_counts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let entry = counts.entry(lease_id.clone()).or_insert(0);
+                *entry += 1;
+                *entry
+            };
+            let position = self
+                .acquired_order
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .position(|id| id == lease_id);
+            match self.policy {
+                CompensationReleasePolicy::BarrierThenHangSecondBackground => {
+                    if attempt <= INLINE_ATTEMPTS {
+                        return Err(PodraError::Transport {
+                            message: "transient inline failure".to_owned(),
+                        });
+                    }
+                    match position {
+                        Some(0) => {
+                            self.barrier_bg_entered.notify_waiters();
+                            self.release_barrier_bg.notified().await;
+                            self.inner.release(lease_id).await
+                        }
+                        Some(1) => std::future::pending().await,
+                        _ => self.inner.release(lease_id).await,
+                    }
+                }
+                CompensationReleasePolicy::HangInlineThenHangFirstShutdown => {
+                    if attempt == 1 {
+                        std::future::pending::<()>().await;
+                    }
+                    if position == Some(0) {
+                        std::future::pending::<()>().await;
+                    }
+                    self.inner.release(lease_id).await
+                }
+            }
+        }
+    }
+
+    /// Commits one ephemeral acquire, drops its client socket, releases its reply gate, and waits
+    /// until `release_counts[lease_id] >= min_release_attempts`.
+    async fn trigger_undelivered_acquire(
+        sock: &Path,
+        agent_name: &str,
+        acquire_entered: &Notify,
+        release_gate: &Notify,
+        acquired_order: &Arc<StdMutex<Vec<LeaseId>>>,
+        release_counts: &Arc<StdMutex<std::collections::HashMap<LeaseId, usize>>>,
+        min_release_attempts: usize,
+    ) -> LeaseId {
+        let entered = acquire_entered.notified();
+        tokio::pin!(entered);
+        entered.as_mut().enable();
+        let mut stream = UnixStream::connect(sock).await.expect("connect");
+        write_frame(
+            &mut stream,
+            &RequestEnvelope::new(
+                DaemonRequest::Acquire(AcquireRequest::ephemeral(AgentIdentity::new(agent_name))),
+                None,
+            ),
+        )
+        .await
+        .expect("write acquire");
+        tokio::time::timeout(Duration::from_secs(2), entered)
+            .await
+            .expect("acquire did not commit");
+        let lease_id = acquired_order
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .last()
+            .cloned()
+            .expect("acquired lease recorded");
+        drop(stream);
+        release_gate.notify_waiters();
+        wait_until("compensation attempts reached target", || {
+            let release_counts = Arc::clone(release_counts);
+            let lease_id = lease_id.clone();
+            async move {
+                release_counts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&lease_id)
+                    .copied()
+                    .unwrap_or(0)
+                    >= min_release_attempts
+            }
+        })
+        .await;
+        lease_id
+    }
+
+    #[tokio::test]
+    async fn daemon_background_compensation_times_out_hung_item_and_continues_to_next() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let sock = temp_dir.path().join("bg-timeout.sock");
+        let backend = Arc::new(FakeDeviceBackend::new());
+        let fleet = new_test_fleet(Arc::clone(&backend));
+        let acquire_entered = Arc::new(Notify::new());
+        let gate_0 = Arc::new(Notify::new());
+        let gate_1 = Arc::new(Notify::new());
+        let gate_2 = Arc::new(Notify::new());
+        let barrier_bg_entered = Arc::new(Notify::new());
+        let release_barrier_bg = Arc::new(Notify::new());
+        let acquired_order = Arc::new(StdMutex::new(Vec::new()));
+        let release_counts = Arc::new(StdMutex::new(std::collections::HashMap::new()));
+        let wrapped = Arc::new(WrappedFleet(SequencedCompensationFleet {
+            inner: Arc::clone(&fleet) as Arc<dyn FleetControl>,
+            policy: CompensationReleasePolicy::BarrierThenHangSecondBackground,
+            acquire_entered: Arc::clone(&acquire_entered),
+            acquire_release_gates: vec![
+                Arc::clone(&gate_0),
+                Arc::clone(&gate_1),
+                Arc::clone(&gate_2),
+            ],
+            barrier_bg_entered: Arc::clone(&barrier_bg_entered),
+            release_barrier_bg: Arc::clone(&release_barrier_bg),
+            acquired_order: Arc::clone(&acquired_order),
+            release_counts: Arc::clone(&release_counts),
+        }));
+        let handle = DaemonServer::bind(sock.clone(), wrapped)
+            .expect("bind")
+            .spawn();
+
+        // 1. Hold Flush #1 open on a barrier lease so Lease 1 and Lease 2 can both finish all
+        //    inline retries and sit ready in `[Lease 1, Lease 2]` before Flush #2 snapshots.
+        let barrier_entered = barrier_bg_entered.notified();
+        tokio::pin!(barrier_entered);
+        barrier_entered.as_mut().enable();
+        let _barrier_lease = trigger_undelivered_acquire(
+            &sock,
+            "barrier-agent",
+            &acquire_entered,
+            &gate_0,
+            &acquired_order,
+            &release_counts,
+            INLINE_ATTEMPTS,
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(2), barrier_entered)
+            .await
+            .expect("barrier lease did not enter Flush #1");
+
+        // 2. Enqueue hung Lease 1 strictly ahead of healthy Lease 2 while Flush #1 is held.
+        let hung_lease = trigger_undelivered_acquire(
+            &sock,
+            "hung-agent",
+            &acquire_entered,
+            &gate_1,
+            &acquired_order,
+            &release_counts,
+            INLINE_ATTEMPTS,
+        )
+        .await;
+        let healthy_lease = trigger_undelivered_acquire(
+            &sock,
+            "healthy-agent",
+            &acquire_entered,
+            &gate_2,
+            &acquired_order,
+            &release_counts,
+            INLINE_ATTEMPTS,
+        )
+        .await;
+        // Let both connection tasks finish dropping their inline guards before releasing Flush #1.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        release_barrier_bg.notify_waiters();
+
+        // 3. Flush #2 runs `[hung_lease, healthy_lease]`: `hung_lease` times out at
+        //    COMPENSATION_ATTEMPT_TIMEOUT and `healthy_lease` immediately completes next.
+        wait_until(
+            "second queued lease is released after first times out",
+            || {
+                let fleet = Arc::clone(&fleet);
+                let healthy_lease = healthy_lease.clone();
+                async move {
+                    let devices = fleet.list_devices().await.expect("list");
+                    devices.len() == 1 && devices[0].state.lease_id() != Some(&healthy_lease)
+                }
+            },
+        )
+        .await;
+
+        let hung_attempts = release_counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&hung_lease)
+            .copied()
+            .unwrap_or(0);
+        assert!(
+            hung_attempts > INLINE_ATTEMPTS,
+            "hung lease must have entered background flush and timed out (attempts={hung_attempts})"
+        );
+
+        handle.shutdown().await.expect("shutdown failed");
+    }
+
+    #[tokio::test]
+    async fn daemon_shutdown_flush_bounds_hung_item_and_runs_later_compensation() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let sock = temp_dir.path().join("shutdown-flush-timeout.sock");
+        let backend = Arc::new(FakeDeviceBackend::new());
+        let fleet = new_test_fleet(Arc::clone(&backend));
+        let acquire_entered = Arc::new(Notify::new());
+        let gate_1 = Arc::new(Notify::new());
+        let gate_2 = Arc::new(Notify::new());
+        let barrier_bg_entered = Arc::new(Notify::new());
+        let release_barrier_bg = Arc::new(Notify::new());
+        let acquired_order = Arc::new(StdMutex::new(Vec::new()));
+        let release_counts = Arc::new(StdMutex::new(std::collections::HashMap::new()));
+        let wrapped = Arc::new(WrappedFleet(SequencedCompensationFleet {
+            inner: Arc::clone(&fleet) as Arc<dyn FleetControl>,
+            policy: CompensationReleasePolicy::HangInlineThenHangFirstShutdown,
+            acquire_entered: Arc::clone(&acquire_entered),
+            acquire_release_gates: vec![Arc::clone(&gate_1), Arc::clone(&gate_2)],
+            barrier_bg_entered: Arc::clone(&barrier_bg_entered),
+            release_barrier_bg: Arc::clone(&release_barrier_bg),
+            acquired_order: Arc::clone(&acquired_order),
+            release_counts: Arc::clone(&release_counts),
+        }));
+        let handle = DaemonServer::bind(sock.clone(), wrapped)
+            .expect("bind")
+            .spawn();
+
+        // Queue lease 1 strictly ahead of lease 2 so shutdown final flush processes `[lease 1, lease 2]`.
+        let first_lease = trigger_undelivered_acquire(
+            &sock,
+            "shutdown-hung",
+            &acquire_entered,
+            &gate_1,
+            &acquired_order,
+            &release_counts,
+            1,
+        )
+        .await;
+        let second_lease = trigger_undelivered_acquire(
+            &sock,
+            "shutdown-healthy",
+            &acquire_entered,
+            &gate_2,
+            &acquired_order,
+            &release_counts,
+            1,
+        )
+        .await;
+
+        // Shutdown aborts both hung inline tasks, then runs the final flush. Even though lease 1
+        // hangs during final flush, per-item shutdown timeout lets lease 2 complete before exit.
+        handle.shutdown().await.expect("shutdown failed");
+
+        let first_attempts = release_counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&first_lease)
+            .copied()
+            .unwrap_or(0);
+        assert_eq!(
+            first_attempts, 2,
+            "first lease must have entered both inline attempt and timed-out shutdown flush"
+        );
+        let devices = fleet.list_devices().await.expect("list");
+        assert_eq!(
+            devices.len(),
+            1,
+            "shutdown final flush must release second lease despite first hanging: {devices:?}"
+        );
+        assert_ne!(devices[0].state.lease_id(), Some(&second_lease));
+    }
+
+    #[tokio::test]
+    async fn daemon_retains_inline_compensation_when_aborted_during_shutdown() {
+        struct HangFirstResumeTakeoverFleet {
+            inner: Arc<dyn FleetControl>,
+            pause_committed: Arc<Notify>,
+            pause_release: Arc<Notify>,
+            inline_resume_entered: Arc<Notify>,
+            hang_first_resume: AtomicBool,
+        }
+
+        #[async_trait]
+        impl DelegatingFleetControl for HangFirstResumeTakeoverFleet {
+            fn inner(&self) -> &dyn FleetControl {
+                self.inner.as_ref()
+            }
+
+            async fn pause_for_human(
+                &self,
+                device_id: &DeviceId,
+            ) -> Result<TakeoverTicket, PodraError> {
+                let ticket = self.inner.pause_for_human(device_id).await?;
+                self.pause_committed.notify_waiters();
+                self.pause_release.notified().await;
+                Ok(ticket)
+            }
+
+            async fn resume_takeover(
+                &self,
+                device_id: &DeviceId,
+                takeover_id: u64,
+            ) -> Result<(), PodraError> {
+                if self.hang_first_resume.swap(false, Ordering::SeqCst) {
+                    self.inline_resume_entered.notify_waiters();
+                    std::future::pending::<()>().await;
+                }
+                self.inner.resume_takeover(device_id, takeover_id).await
+            }
+        }
+
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let sock = temp_dir.path().join("inline-abort-shutdown.sock");
+        let backend = Arc::new(FakeDeviceBackend::new());
+        let fleet = new_test_fleet(Arc::clone(&backend));
+        let lease = fleet
+            .acquire(AcquireRequest::ephemeral(AgentIdentity::new("claude")))
+            .await
+            .expect("acquire");
+
+        let pause_committed = Arc::new(Notify::new());
+        let pause_release = Arc::new(Notify::new());
+        let inline_resume_entered = Arc::new(Notify::new());
+        let wrapped = Arc::new(WrappedFleet(HangFirstResumeTakeoverFleet {
+            inner: Arc::clone(&fleet) as Arc<dyn FleetControl>,
+            pause_committed: Arc::clone(&pause_committed),
+            pause_release: Arc::clone(&pause_release),
+            inline_resume_entered: Arc::clone(&inline_resume_entered),
+            hang_first_resume: AtomicBool::new(true),
+        }));
+        let handle = DaemonServer::bind(sock.clone(), wrapped)
+            .expect("bind")
+            .spawn();
+
+        let committed = pause_committed.notified();
+        tokio::pin!(committed);
+        committed.as_mut().enable();
+        let mut stream = UnixStream::connect(&sock).await.expect("connect");
+        write_frame(
+            &mut stream,
+            &RequestEnvelope::new(
+                DaemonRequest::PauseForHuman {
+                    device_id: lease.device_id.clone(),
+                },
+                None,
+            ),
+        )
+        .await
+        .expect("write pause");
+        tokio::time::timeout(Duration::from_secs(2), committed)
+            .await
+            .expect("pause did not commit");
+
+        let inline = inline_resume_entered.notified();
+        tokio::pin!(inline);
+        inline.as_mut().enable();
+        drop(stream);
+        pause_release.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(2), inline)
+            .await
+            .expect("inline takeover compensation did not start");
+
+        // Shutdown drains, aborts the hung inline connection task, and completes the queued
+        // takeover resume in the final shutdown flush.
+        handle.shutdown().await.expect("shutdown failed");
+        let devices = fleet.list_devices().await.expect("list");
+        assert!(
+            matches!(devices[0].state, DeviceState::AgentBound { .. }),
+            "takeover queued before inline await must be resumed during shutdown final flush: {:?}",
+            devices[0].state
+        );
+    }
+
+    #[tokio::test]
+    async fn daemon_auth_prunes_expired_leases_without_client_list_devices() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let socket_path = temp_dir.path().join("auth-expiry.sock");
+        let backend = Arc::new(FakeDeviceBackend::new());
+        let usb_id = DeviceId::new("usb-short-ttl");
+        backend.add_usb_device(usb_id.clone(), "Pixel", "SER-1", Some(35));
+        let fleet = new_test_fleet(Arc::clone(&backend));
+
+        let mut auth = DaemonAuth::new();
+        let agent_tok = auth.issue_token(ClientRole::Agent);
+        let handle = DaemonServer::bind(
+            socket_path.clone(),
+            Arc::clone(&fleet) as Arc<dyn FleetControl>,
+        )
+        .expect("bind")
+        .with_auth(auth)
+        .spawn();
+        let client = DaemonClient::new(socket_path).with_auth_token(agent_tok);
+
+        let mut first_lease = None;
+        for _ in 0..3 {
+            let lease = client
+                .acquire(AcquireRequest {
+                    agent: AgentIdentity::new("churn"),
+                    spec: crate::types::DeviceSpec {
+                        kind: Some(DeviceKind::AndroidUsb),
+                        ..Default::default()
+                    },
+                    ephemeral: false,
+                    ttl_ms: Some(25),
+                })
+                .await
+                .expect("acquire short ttl");
+            if first_lease.is_none() {
+                first_lease = Some(lease.id);
+            }
+            tokio::time::sleep(Duration::from_millis(45)).await;
+        }
+        // Trigger expiry of the last lease via a final acquire without ever calling list_devices
+        // or release.
+        let _latest = client
+            .acquire(AcquireRequest {
+                agent: AgentIdentity::new("churn"),
+                spec: crate::types::DeviceSpec {
+                    kind: Some(DeviceKind::AndroidUsb),
+                    ..Default::default()
+                },
+                ephemeral: false,
+                ttl_ms: Some(5_000),
+            })
+            .await
+            .expect("final acquire");
+
+        // Poll a non-mutating operation (`exec`) rather than `release`, because `release` removes
+        // stale ownership records on `InvalidLease` and would mask missing event-driven cleanup.
+        let expired_id = first_lease.expect("first lease");
+        wait_until(
+            "event-driven cleanup retires expired lease ownership",
+            || {
+                let client = client.clone();
+                let expired_id = expired_id.clone();
+                async move {
+                    matches!(
+                        client
+                            .exec(Target::Lease(expired_id), DeviceOp::Screenshot)
+                            .await,
+                        Err(PodraError::Forbidden { .. })
+                    )
+                }
+            },
+        )
+        .await;
+
+        handle.shutdown().await.expect("shutdown failed");
+    }
+
+    #[tokio::test]
+    async fn daemon_takeover_compensation_does_not_resume_newer_acknowledged_takeover() {
+        struct GatedResumeTakeoverFleet {
+            inner: Arc<dyn FleetControl>,
+            entered: Arc<Notify>,
+            release: Arc<Notify>,
+            completed: Arc<Notify>,
+            gate_once: AtomicBool,
+        }
+
+        #[async_trait]
+        impl DelegatingFleetControl for GatedResumeTakeoverFleet {
+            fn inner(&self) -> &dyn FleetControl {
+                self.inner.as_ref()
+            }
+
+            async fn resume_takeover(
+                &self,
+                device_id: &DeviceId,
+                takeover_id: u64,
+            ) -> Result<(), PodraError> {
+                let gated = self.gate_once.swap(false, Ordering::SeqCst);
+                if gated {
+                    self.entered.notify_waiters();
+                    self.release.notified().await;
+                }
+                let res = self.inner.resume_takeover(device_id, takeover_id).await;
+                if gated {
+                    self.completed.notify_waiters();
+                }
+                res
+            }
+        }
+
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let sock = temp_dir.path().join("takeover-gen.sock");
+        let backend = Arc::new(FakeDeviceBackend::new());
+        let fleet = new_test_fleet(Arc::clone(&backend));
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let completed = Arc::new(Notify::new());
+        let wrapped = Arc::new(WrappedFleet(GatedResumeTakeoverFleet {
+            inner: Arc::clone(&fleet) as Arc<dyn FleetControl>,
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+            completed: Arc::clone(&completed),
+            gate_once: AtomicBool::new(true),
+        }));
+        let handle = DaemonServer::bind(sock.clone(), wrapped)
+            .expect("bind")
+            .spawn();
+
+        let lease = fleet
+            .acquire(AcquireRequest::ephemeral(AgentIdentity::new("claude")))
+            .await
+            .expect("acquire");
+        let exec_gate = backend.arm_exec_gate();
+        let f2 = Arc::clone(&fleet);
+        let lid = lease.id.clone();
+        let exec_task =
+            tokio::spawn(async move { f2.exec(Target::Lease(lid), DeviceOp::Screenshot).await });
+        tokio::time::timeout(Duration::from_secs(2), exec_gate.wait_entered())
+            .await
+            .expect("exec entered");
+
+        let mut stream = UnixStream::connect(&sock).await.expect("connect");
+        write_frame(
+            &mut stream,
+            &RequestEnvelope::new(
+                DaemonRequest::PauseForHuman {
+                    device_id: lease.device_id.clone(),
+                },
+                None,
+            ),
+        )
+        .await
+        .expect("write pause");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        let comp_started = entered.notified();
+        tokio::pin!(comp_started);
+        comp_started.as_mut().enable();
+        drop(stream);
+        exec_gate.release();
+        exec_task.await.expect("join").expect("exec ok");
+
+        tokio::time::timeout(Duration::from_secs(2), comp_started)
+            .await
+            .expect("compensation for Pause A did not start");
+
+        // Another operator legitimately resumes A and starts a newer Pause B.
+        fleet
+            .resume_agent(&lease.device_id)
+            .await
+            .expect("human resume A");
+        let ticket_b = fleet
+            .pause_for_human(&lease.device_id)
+            .await
+            .expect("human pause B");
+        assert!(ticket_b.takeover_id > 1);
+
+        // Compensation for A finishes now and must leave Pause B intact!
+        let comp_done = completed.notified();
+        tokio::pin!(comp_done);
+        comp_done.as_mut().enable();
+        release.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(2), comp_done)
+            .await
+            .expect("compensation for Pause A did not complete");
+        let devices = fleet.list_devices().await.expect("list");
+        assert!(
+            matches!(devices[0].state, DeviceState::HumanTakeover { .. }),
+            "compensation for superseded Pause A must not resume Pause B: {:?}",
+            devices[0].state
+        );
+
+        handle.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn daemon_list_devices_does_not_prune_concurrent_acquire_ownership() {
+        struct GatedListFleet {
+            inner: Arc<dyn FleetControl>,
+            list_entered: Arc<Notify>,
+            list_release: Arc<Notify>,
+            gate_once: AtomicBool,
+        }
+
+        #[async_trait]
+        impl DelegatingFleetControl for GatedListFleet {
+            fn inner(&self) -> &dyn FleetControl {
+                self.inner.as_ref()
+            }
+
+            async fn list_devices(&self) -> Result<Vec<DeviceSnapshot>, PodraError> {
+                let devices = self.inner.list_devices().await?;
+                if self.gate_once.swap(false, Ordering::SeqCst) {
+                    self.list_entered.notify_waiters();
+                    self.list_release.notified().await;
+                }
+                Ok(devices)
+            }
+        }
+
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let sock = temp_dir.path().join("list-race-auth.sock");
+        let backend = Arc::new(FakeDeviceBackend::new());
+        let fleet = new_test_fleet(Arc::clone(&backend));
+        let list_entered = Arc::new(Notify::new());
+        let list_release = Arc::new(Notify::new());
+        let wrapped = Arc::new(WrappedFleet(GatedListFleet {
+            inner: Arc::clone(&fleet) as Arc<dyn FleetControl>,
+            list_entered: Arc::clone(&list_entered),
+            list_release: Arc::clone(&list_release),
+            gate_once: AtomicBool::new(true),
+        }));
+
+        let mut auth = DaemonAuth::new();
+        let observer_tok = auth.issue_token(ClientRole::Observer);
+        let agent_tok = auth.issue_token(ClientRole::Agent);
+        let handle = DaemonServer::bind(sock.clone(), wrapped)
+            .expect("bind")
+            .with_auth(auth)
+            .spawn();
+
+        let observer = DaemonClient::new(sock.clone()).with_auth_token(observer_tok);
+        let agent = DaemonClient::new(sock).with_auth_token(agent_tok);
+
+        // 1. Observer starts list_devices, reads an empty snapshot from Fleet, and pauses
+        //    right before ServerContext::prune_to_devices runs.
+        let entered = list_entered.notified();
+        tokio::pin!(entered);
+        entered.as_mut().enable();
+        let list_task = tokio::spawn(async move { observer.list_devices().await });
+        tokio::time::timeout(Duration::from_secs(2), entered)
+            .await
+            .expect("observer list_devices did not reach gate");
+
+        // 2. While the stale snapshot is in flight, Agent acquires a lease and records ownership.
+        let lease = agent
+            .acquire(AcquireRequest::ephemeral(AgentIdentity::new("racer")))
+            .await
+            .expect("agent acquire failed");
+
+        // 3. Release Observer's stale list_devices; generation-aware pruning must keep Agent's lease!
+        list_release.notify_waiters();
+        let listed = list_task
+            .await
+            .expect("list join")
+            .expect("observer list failed");
+        assert!(listed.is_empty());
+
+        // 4. Agent can still exec and release its newly granted lease without Forbidden.
+        agent
+            .exec(Target::Lease(lease.id.clone()), DeviceOp::Screenshot)
+            .await
+            .expect("concurrent lease must remain authorized after stale list_devices");
+        agent
+            .release(&lease.id)
+            .await
+            .expect("concurrent lease must remain releasable after stale list_devices");
+
+        handle.shutdown().await.expect("shutdown");
     }
 }

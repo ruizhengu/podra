@@ -1,9 +1,10 @@
 //! Checks by which a daemon and its clients establish that they are talking to each other rather
 //! than to another local user's process.
 
+use std::collections::VecDeque;
 use std::fs::Metadata;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use tokio::net::UnixStream;
 
@@ -15,6 +16,8 @@ const WRITABLE_BY_OTHERS: u32 = 0o022;
 const ACCESSIBLE_BY_OTHERS: u32 = 0o077;
 /// The sticky bit, which restricts removing or renaming a directory's entries to their owners.
 const STICKY: u32 = 0o1000;
+/// Maximum symlink hops followed while validating a named socket path.
+const MAX_SYMLINK_HOPS: usize = 40;
 
 pub(super) fn current_euid() -> u32 {
     // SAFETY: `geteuid` is thread-safe and has no preconditions.
@@ -89,14 +92,145 @@ pub(super) fn validate_socket_file(
     Ok(())
 }
 
+fn validate_ancestor_dir(
+    path: &Path,
+    meta: &Metadata,
+    expected_uid: u32,
+) -> Result<(), PodraError> {
+    let mode = meta.permissions().mode();
+    let trusted_owner = meta.uid() == 0 || meta.uid() == expected_uid;
+    let protected_shared_dir = meta.uid() == 0 && mode & STICKY != 0;
+    if !trusted_owner || (mode & WRITABLE_BY_OTHERS != 0 && !protected_shared_dir) {
+        return Err(PodraError::Transport {
+            message: format!(
+                "refusing socket path under {path:?} (owned by uid {}, mode {:#o}): another local user could replace it",
+                meta.uid(),
+                mode & 0o7777
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Extracts normal/`..` path segments from `path`, resetting and validating `/` whenever `path`
+/// starts with a root component.
+fn extract_segments_and_validate_root(
+    path: &Path,
+    current: &mut PathBuf,
+    expected_uid: u32,
+) -> Result<Vec<std::ffi::OsString>, PodraError> {
+    let mut segments = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::RootDir => {
+                *current = PathBuf::from("/");
+                let root_meta =
+                    std::fs::symlink_metadata(&*current).map_err(|err| PodraError::Transport {
+                        message: format!("failed to stat root directory: {err}"),
+                    })?;
+                validate_ancestor_dir(current, &root_meta, expected_uid)?;
+            }
+            Component::CurDir | Component::Prefix(_) => {}
+            Component::ParentDir => segments.push(std::ffi::OsString::from("..")),
+            Component::Normal(seg) => segments.push(seg.to_os_string()),
+        }
+    }
+    Ok(segments)
+}
+
+/// Walks every component and symlink hop of `named_parent`, validating every traversed directory
+/// and symlink owner along both the spelled-out path and any symlink targets, and returns the
+/// resolved directory path.
+fn resolve_and_validate_path_hops(
+    named_parent: &Path,
+    expected_uid: u32,
+) -> Result<PathBuf, PodraError> {
+    let abs = if named_parent.is_absolute() {
+        named_parent.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|err| PodraError::Transport {
+                message: format!("failed to resolve current directory: {err}"),
+            })?
+            .join(named_parent)
+    };
+
+    let mut current = PathBuf::new();
+    let mut remaining: VecDeque<std::ffi::OsString> =
+        extract_segments_and_validate_root(&abs, &mut current, expected_uid)?.into();
+
+    let mut symlink_hops = 0usize;
+    while let Some(seg) = remaining.pop_front() {
+        if seg == ".." {
+            if current != Path::new("/") {
+                current.pop();
+            }
+            continue;
+        }
+        let next = current.join(&seg);
+        let meta = std::fs::symlink_metadata(&next).map_err(|err| PodraError::Transport {
+            message: format!(
+                "failed to stat socket path component {}: {err}",
+                next.display()
+            ),
+        })?;
+
+        if meta.file_type().is_symlink() {
+            symlink_hops += 1;
+            if symlink_hops > MAX_SYMLINK_HOPS {
+                return Err(PodraError::Transport {
+                    message: format!(
+                        "too many symlink hops while resolving socket parent {}",
+                        named_parent.display()
+                    ),
+                });
+            }
+            if meta.uid() != 0 && meta.uid() != expected_uid {
+                return Err(PodraError::Transport {
+                    message: format!(
+                        "refusing symlink {} owned by uid {} (expected root or {expected_uid})",
+                        next.display(),
+                        meta.uid()
+                    ),
+                });
+            }
+            let target = std::fs::read_link(&next).map_err(|err| PodraError::Transport {
+                message: format!("failed to read symlink {}: {err}", next.display()),
+            })?;
+            let prefix_segs =
+                extract_segments_and_validate_root(&target, &mut current, expected_uid)?;
+            for s in prefix_segs.into_iter().rev() {
+                remaining.push_front(s);
+            }
+            continue;
+        }
+
+        if !meta.is_dir() {
+            return Err(PodraError::Transport {
+                message: format!(
+                    "socket parent component {} is not a directory",
+                    next.display()
+                ),
+            });
+        }
+        current = next;
+        if !remaining.is_empty() {
+            validate_ancestor_dir(&current, &meta, expected_uid)?;
+        }
+    }
+
+    Ok(current)
+}
+
 /// Ensures no other local user can replace or spoof `socket_path`, which both ends must establish
 /// before trusting the pathname: a client sends lease IDs and operation arguments to whatever is
 /// listening there, and a daemon would otherwise remove "its" stale socket on startup.
 ///
-/// The immediate parent must be a directory owned by `expected_uid` that is neither group- nor
-/// world-writable. Every directory above it must be owned by root or `expected_uid` and likewise
-/// not writable by others, except that a root-owned directory carrying the sticky bit (such as
-/// `/tmp`) is accepted because the kernel already stops other users from replacing its entries.
+/// Validates both the named path (every directory and symlink hop used to reach the socket) and
+/// the final resolved directory: the immediate parent must be a directory owned by `expected_uid`
+/// that is neither group- nor world-writable, and every directory above it (or containing a
+/// symlink hop) must be owned by root or `expected_uid` and not writable by others (except a
+/// root-owned sticky directory such as `/tmp`).
 pub(super) fn validate_socket_parent_dir(
     socket_path: &Path,
     expected_uid: u32,
@@ -105,14 +239,10 @@ pub(super) fn validate_socket_parent_dir(
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty());
     let parent = named_parent.unwrap_or(Path::new("."));
-    // Check the real directories rather than the spelled-out path: a symlink is itself an entry
-    // of its own parent, so only the resolved chain says who can redirect the pathname.
-    let resolved = std::fs::canonicalize(parent).map_err(|err| PodraError::Transport {
-        message: format!(
-            "failed to resolve socket parent directory {}: {err}",
-            parent.display()
-        ),
-    })?;
+
+    // Validate every named component and symlink hop so a symlink inside a shared writable
+    // directory pointing at a private directory is rejected.
+    let resolved = resolve_and_validate_path_hops(parent, expected_uid)?;
     let meta = std::fs::metadata(&resolved).map_err(|err| PodraError::Transport {
         message: format!(
             "failed to stat socket parent directory {}: {err}",
@@ -133,24 +263,6 @@ pub(super) fn validate_socket_parent_dir(
                 parent.display()
             ),
         });
-    }
-
-    for ancestor in resolved.ancestors().skip(1) {
-        let meta = std::fs::metadata(ancestor).map_err(|err| PodraError::Transport {
-            message: format!("failed to stat socket ancestor directory {ancestor:?}: {err}"),
-        })?;
-        let mode = meta.permissions().mode();
-        let trusted_owner = meta.uid() == 0 || meta.uid() == expected_uid;
-        let protected_shared_dir = meta.uid() == 0 && mode & STICKY != 0;
-        if !trusted_owner || (mode & WRITABLE_BY_OTHERS != 0 && !protected_shared_dir) {
-            return Err(PodraError::Transport {
-                message: format!(
-                    "refusing socket path under {ancestor:?} (owned by uid {}, mode {:#o}): another local user could replace it",
-                    meta.uid(),
-                    mode & 0o7777
-                ),
-            });
-        }
     }
     Ok(())
 }

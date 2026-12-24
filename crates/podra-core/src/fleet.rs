@@ -34,6 +34,16 @@ pub trait FleetControl: Send + Sync {
     /// Hands a paused device back to its owning agent and unblocks any parked agent operations.
     async fn resume_agent(&self, device_id: &DeviceId) -> Result<(), PodraError>;
 
+    /// Atomically resumes only the specific takeover transition identified by `takeover_id`.
+    ///
+    /// Returns [`PodraError::NotInHumanTakeover`] without modifying state if a different takeover
+    /// is now active, so delayed compensation for an undelivered ticket cannot undo a later pause.
+    async fn resume_takeover(
+        &self,
+        device_id: &DeviceId,
+        takeover_id: u64,
+    ) -> Result<(), PodraError>;
+
     /// Executes a snapshot operation (lease-checked and takeover-aware for `Target::Lease`).
     async fn snapshot(&self, target: Target, op: SnapshotOp) -> Result<SnapshotInfo, PodraError>;
 
@@ -48,6 +58,12 @@ pub trait FleetControl: Send + Sync {
 struct PortPair {
     console: u16,
     grpc: u16,
+}
+
+fn device_ports(handle: &DeviceHandle) -> impl Iterator<Item = u16> {
+    [handle.console_port, handle.grpc_port]
+        .into_iter()
+        .flatten()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +94,7 @@ enum ManagedDeviceState {
         expires_at_ms: u64,
     },
     HumanTakeover {
+        takeover_id: u64,
         paused_lease_id: LeaseId,
         agent: AgentIdentity,
         since_ms: u64,
@@ -198,10 +215,12 @@ struct FleetState {
     device_op_locks: HashMap<DeviceId, Weak<AsyncMutex<()>>>,
     orphan_clones: Vec<OrphanClone>,
     in_flight_spawn_ports: HashMap<u64, PortPair>,
+    excluded_discovered_ports: BTreeSet<u16>,
     used_ports: BTreeSet<u16>,
     spawn_commit_gen: u64,
     next_spawn_id: u64,
     next_device_gen: u64,
+    next_takeover_id: u64,
     next_orphan_id: u64,
     next_seq: u64,
 }
@@ -308,18 +327,20 @@ impl FleetState {
     }
 
     fn is_port_referenced_by_tracked_resources(&self, port: u16) -> bool {
-        self.devices.values().any(|dev| {
-            dev.handle.console_port == Some(port)
-                || dev.handle.grpc_port == Some(port)
-                || dev
-                    .reserved_ports
-                    .is_some_and(|p| p.console == port || p.grpc == port)
-        }) || self.orphan_clones.iter().any(|orphan| {
-            orphan.reserved_ports.console == port || orphan.reserved_ports.grpc == port
-        }) || self
-            .in_flight_spawn_ports
-            .values()
-            .any(|ports| ports.console == port || ports.grpc == port)
+        self.excluded_discovered_ports.contains(&port)
+            || self.devices.values().any(|dev| {
+                device_ports(&dev.handle).any(|p| p == port)
+                    || dev
+                        .reserved_ports
+                        .is_some_and(|p| p.console == port || p.grpc == port)
+            })
+            || self.orphan_clones.iter().any(|orphan| {
+                orphan.reserved_ports.console == port || orphan.reserved_ports.grpc == port
+            })
+            || self
+                .in_flight_spawn_ports
+                .values()
+                .any(|ports| ports.console == port || ports.grpc == port)
     }
 
     fn release_port_if_unreferenced(&mut self, port: u16) {
@@ -337,10 +358,7 @@ impl FleetState {
         if let Some(ports) = reserved {
             self.release_port_pair(ports);
         }
-        if let Some(port) = handle.console_port {
-            self.release_port_if_unreferenced(port);
-        }
-        if let Some(port) = handle.grpc_port {
+        for port in device_ports(handle) {
             self.release_port_if_unreferenced(port);
         }
     }
@@ -604,54 +622,9 @@ impl<B: DeviceBackend + 'static> Fleet<B> {
 
         let notifies_to_wake: Vec<Arc<Notify>> = {
             let mut state = self.lock_state();
-            for dev in discovered {
-                let id = dev.handle.id.clone();
-                if state.devices.contains_key(&id) {
-                    continue;
-                }
-                if state.devices.len() >= MAX_MANAGED_DEVICES {
-                    tracing::warn!(
-                        device_id = %id,
-                        max = MAX_MANAGED_DEVICES,
-                        "ignoring discovered device beyond MAX_MANAGED_DEVICES"
-                    );
-                    continue;
-                }
-                if let Err(err) =
-                    validate_device_metadata(&id, &dev.name, &dev.handle.serial, &dev.snapshots)
-                {
-                    tracing::warn!(
-                        device_id = %id,
-                        error = %err,
-                        "ignoring discovered device with invalid metadata"
-                    );
-                    continue;
-                }
-                if let Some(port) = dev.handle.console_port {
-                    state.used_ports.insert(port);
-                }
-                if let Some(port) = dev.handle.grpc_port {
-                    state.used_ports.insert(port);
-                }
-                let generation = state.next_generation();
-                let op_lock = state.op_lock_for(&id);
-                let managed = ManagedDevice {
-                    generation,
-                    handle: dev.handle,
-                    reserved_ports: None,
-                    name: dev.name,
-                    api_level: dev.api_level,
-                    ephemeral: false,
-                    snapshots: dev.snapshots,
-                    state: ManagedDeviceState::Idle,
-                    takeover_notify: Arc::new(Notify::new()),
-                    op_lock,
-                };
-                let snap = managed.snapshot();
-                state.devices.insert(id, managed);
-                state.emit(&self.event_tx, FleetEventKind::DeviceAdded { device: snap });
-            }
 
+            // 1. Detach missing non-ephemeral devices FIRST so newly connected devices can claim
+            //    freed inventory slots within the same refresh.
             let mut detached_ids: Vec<DeviceId> = state
                 .devices
                 .iter()
@@ -700,6 +673,79 @@ impl<B: DeviceBackend + 'static> Fleet<B> {
                 );
             }
             state.prune_unused_op_locks();
+
+            // 2. Admit newly discovered devices, preserving port occupancy for any discovered
+            //    device excluded from inventory (over capacity, invalid metadata, or deferred
+            //    while a previous instance's operation still holds `op_lock`).
+            let mut new_excluded_ports = BTreeSet::new();
+            for dev in discovered {
+                let id = dev.handle.id.clone();
+                if state.devices.contains_key(&id) {
+                    continue;
+                }
+                // An in-flight operation still holds the previous instance's lock. Admit the
+                // replacement only after that operation releases it.
+                if state
+                    .device_op_locks
+                    .get(&id)
+                    .and_then(Weak::upgrade)
+                    .is_some_and(|lock| lock.try_lock().is_err())
+                {
+                    new_excluded_ports.extend(device_ports(&dev.handle));
+                    continue;
+                }
+                if state.devices.len() >= MAX_MANAGED_DEVICES {
+                    tracing::warn!(
+                        device_id = %id,
+                        max = MAX_MANAGED_DEVICES,
+                        "ignoring discovered device beyond MAX_MANAGED_DEVICES"
+                    );
+                    new_excluded_ports.extend(device_ports(&dev.handle));
+                    continue;
+                }
+                if let Err(err) =
+                    validate_device_metadata(&id, &dev.name, &dev.handle.serial, &dev.snapshots)
+                {
+                    tracing::warn!(
+                        device_id = %id,
+                        error = %err,
+                        "ignoring discovered device with invalid metadata"
+                    );
+                    new_excluded_ports.extend(device_ports(&dev.handle));
+                    continue;
+                }
+                state.used_ports.extend(device_ports(&dev.handle));
+                let generation = state.next_generation();
+                let op_lock = state.op_lock_for(&id);
+                let managed = ManagedDevice {
+                    generation,
+                    handle: dev.handle,
+                    reserved_ports: None,
+                    name: dev.name,
+                    api_level: dev.api_level,
+                    ephemeral: false,
+                    snapshots: dev.snapshots,
+                    state: ManagedDeviceState::Idle,
+                    takeover_notify: Arc::new(Notify::new()),
+                    op_lock,
+                };
+                let snap = managed.snapshot();
+                state.devices.insert(id, managed);
+                state.emit(&self.event_tx, FleetEventKind::DeviceAdded { device: snap });
+            }
+
+            let old_excluded =
+                std::mem::replace(&mut state.excluded_discovered_ports, new_excluded_ports);
+            let fleet_state = &mut *state;
+            fleet_state
+                .used_ports
+                .extend(&fleet_state.excluded_discovered_ports);
+            for port in old_excluded {
+                if !fleet_state.excluded_discovered_ports.contains(&port) {
+                    fleet_state.release_port_if_unreferenced(port);
+                }
+            }
+
             notifies
         };
 
@@ -1417,6 +1463,9 @@ impl<B: DeviceBackend + 'static> Fleet<B> {
             device_id: handle.id.clone(),
         };
 
+        if replaced() {
+            return Err(not_found());
+        }
         match op().await {
             Ok(value) => Ok(value),
             Err(err) if err.is_recoverable_device_error() => {
@@ -1619,6 +1668,82 @@ impl<B: DeviceBackend + 'static> Fleet<B> {
 
         Ok(Some(device_id))
     }
+
+    async fn resume_device_takeover(
+        &self,
+        device_id: &DeviceId,
+        expected_takeover_id: Option<u64>,
+    ) -> Result<(), PodraError> {
+        self.ensure_initial_discovery().await?;
+        let op_lock = self.device_op_lock(device_id)?;
+        let op_guard = op_lock.lock_owned().await;
+
+        let notify = {
+            let mut state = self.lock_state();
+            let now = now_epoch_ms();
+            let (agent, public_state, notify) = {
+                let dev =
+                    state
+                        .devices
+                        .get_mut(device_id)
+                        .ok_or_else(|| PodraError::DeviceNotFound {
+                            device_id: device_id.clone(),
+                        })?;
+                match &dev.state {
+                    ManagedDeviceState::HumanTakeover {
+                        takeover_id,
+                        paused_lease_id,
+                        agent,
+                        remaining_ttl_ms,
+                        ..
+                    } if expected_takeover_id.is_none_or(|expected| expected == *takeover_id) => {
+                        let lease_id = paused_lease_id.clone();
+                        let agent = agent.clone();
+                        let expires_at_ms = now.saturating_add((*remaining_ttl_ms).max(1));
+                        dev.state = ManagedDeviceState::AgentBound {
+                            lease_id,
+                            agent: agent.clone(),
+                            expires_at_ms,
+                        };
+                        (
+                            agent,
+                            dev.state.to_public(),
+                            Arc::clone(&dev.takeover_notify),
+                        )
+                    }
+                    ManagedDeviceState::Idle
+                    | ManagedDeviceState::AgentBound { .. }
+                    | ManagedDeviceState::HumanTakeover { .. } => {
+                        return Err(PodraError::NotInHumanTakeover {
+                            device_id: device_id.clone(),
+                        });
+                    }
+                }
+            };
+
+            state.emit(
+                &self.event_tx,
+                FleetEventKind::TakeoverChanged {
+                    device_id: device_id.clone(),
+                    active: false,
+                    agent: Some(agent),
+                    since_ms: None,
+                },
+            );
+            state.emit(
+                &self.event_tx,
+                FleetEventKind::LeaseChanged {
+                    device_id: device_id.clone(),
+                    state: public_state,
+                },
+            );
+            notify
+        };
+
+        drop(op_guard);
+        notify.notify_waiters();
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -1769,25 +1894,35 @@ impl<B: DeviceBackend + 'static> FleetControl for Fleet<B> {
                             let paused_lease_id = lease_id.clone();
                             let agent = agent.clone();
                             let remaining_ttl_ms = expires_at_ms.saturating_sub(now);
-                            dev.state = ManagedDeviceState::HumanTakeover {
-                                paused_lease_id: paused_lease_id.clone(),
-                                agent: agent.clone(),
-                                since_ms: now,
-                                remaining_ttl_ms,
-                            };
-                            let ticket = TakeoverTicket {
-                                device_id: device_id.clone(),
-                                paused_lease_id,
-                                agent,
-                                since_ms: now,
-                            };
-                            Ok((ticket, dev.state.to_public()))
+                            Ok((paused_lease_id, agent, remaining_ttl_ms))
                         }
                     }
                 };
 
             match outcome {
-                Ok((ticket, public_state)) => {
+                Ok((paused_lease_id, agent, remaining_ttl_ms)) => {
+                    state.next_takeover_id = state.next_takeover_id.saturating_add(1);
+                    let takeover_id = state.next_takeover_id;
+                    let Some(dev) = state.devices.get_mut(device_id) else {
+                        return Err(PodraError::DeviceNotFound {
+                            device_id: device_id.clone(),
+                        });
+                    };
+                    dev.state = ManagedDeviceState::HumanTakeover {
+                        takeover_id,
+                        paused_lease_id: paused_lease_id.clone(),
+                        agent: agent.clone(),
+                        since_ms: now,
+                        remaining_ttl_ms,
+                    };
+                    let public_state = dev.state.to_public();
+                    let ticket = TakeoverTicket {
+                        device_id: device_id.clone(),
+                        paused_lease_id,
+                        agent,
+                        since_ms: now,
+                        takeover_id,
+                    };
                     state.emit(
                         &self.event_tx,
                         FleetEventKind::TakeoverChanged {
@@ -1817,71 +1952,16 @@ impl<B: DeviceBackend + 'static> FleetControl for Fleet<B> {
     }
 
     async fn resume_agent(&self, device_id: &DeviceId) -> Result<(), PodraError> {
-        self.ensure_initial_discovery().await?;
-        let op_lock = self.device_op_lock(device_id)?;
-        let op_guard = op_lock.lock_owned().await;
+        self.resume_device_takeover(device_id, None).await
+    }
 
-        let notify = {
-            let mut state = self.lock_state();
-            let now = now_epoch_ms();
-            let (agent, public_state, notify) =
-                {
-                    let dev = state.devices.get_mut(device_id).ok_or_else(|| {
-                        PodraError::DeviceNotFound {
-                            device_id: device_id.clone(),
-                        }
-                    })?;
-                    match &dev.state {
-                        ManagedDeviceState::HumanTakeover {
-                            paused_lease_id,
-                            agent,
-                            remaining_ttl_ms,
-                            ..
-                        } => {
-                            let lease_id = paused_lease_id.clone();
-                            let agent = agent.clone();
-                            let expires_at_ms = now.saturating_add((*remaining_ttl_ms).max(1));
-                            dev.state = ManagedDeviceState::AgentBound {
-                                lease_id,
-                                agent: agent.clone(),
-                                expires_at_ms,
-                            };
-                            (
-                                agent,
-                                dev.state.to_public(),
-                                Arc::clone(&dev.takeover_notify),
-                            )
-                        }
-                        ManagedDeviceState::Idle | ManagedDeviceState::AgentBound { .. } => {
-                            return Err(PodraError::NotInHumanTakeover {
-                                device_id: device_id.clone(),
-                            });
-                        }
-                    }
-                };
-
-            state.emit(
-                &self.event_tx,
-                FleetEventKind::TakeoverChanged {
-                    device_id: device_id.clone(),
-                    active: false,
-                    agent: Some(agent),
-                    since_ms: None,
-                },
-            );
-            state.emit(
-                &self.event_tx,
-                FleetEventKind::LeaseChanged {
-                    device_id: device_id.clone(),
-                    state: public_state,
-                },
-            );
-            notify
-        };
-
-        drop(op_guard);
-        notify.notify_waiters();
-        Ok(())
+    async fn resume_takeover(
+        &self,
+        device_id: &DeviceId,
+        takeover_id: u64,
+    ) -> Result<(), PodraError> {
+        self.resume_device_takeover(device_id, Some(takeover_id))
+            .await
     }
 
     async fn snapshot(&self, target: Target, op: SnapshotOp) -> Result<SnapshotInfo, PodraError> {

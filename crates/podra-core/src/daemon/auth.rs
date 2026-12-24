@@ -165,32 +165,63 @@ pub(super) struct Principal {
     pub(super) role: ClientRole,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct LeaseOwnerRecord {
+    principal_id: usize,
+    grant_gen: u64,
+}
+
+#[derive(Debug, Default)]
+struct LeaseOwnershipState {
+    owners: HashMap<LeaseId, LeaseOwnerRecord>,
+    next_gen: u64,
+}
+
 /// Which principal holds each lease that was granted through the daemon.
 #[derive(Debug, Default)]
 pub(super) struct LeaseOwnership {
-    owners: Mutex<HashMap<LeaseId, usize>>,
+    state: Mutex<LeaseOwnershipState>,
 }
 
 impl LeaseOwnership {
-    fn lock(&self) -> MutexGuard<'_, HashMap<LeaseId, usize>> {
-        self.owners
+    fn lock(&self) -> MutexGuard<'_, LeaseOwnershipState> {
+        self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Captures the current grant generation BEFORE reading an inventory snapshot from `Fleet`
+    /// so [`Self::prune_to_devices`] never erases leases granted concurrently after that snapshot.
+    pub(super) fn snapshot_gen(&self) -> u64 {
+        self.lock().next_gen
+    }
+
     pub(super) fn record(&self, lease_id: LeaseId, principal_id: usize) {
-        self.lock().insert(lease_id, principal_id);
+        let mut guard = self.lock();
+        guard.next_gen = guard.next_gen.saturating_add(1);
+        let grant_gen = guard.next_gen;
+        guard.owners.insert(
+            lease_id,
+            LeaseOwnerRecord {
+                principal_id,
+                grant_gen,
+            },
+        );
     }
 
     pub(super) fn remove(&self, lease_id: &LeaseId) {
-        self.lock().remove(lease_id);
+        self.lock().owners.remove(lease_id);
     }
 
     pub(super) fn can_access_lease(&self, principal: Principal, lease_id: &LeaseId) -> bool {
         match principal.role {
             ClientRole::Human => true,
             ClientRole::Observer => false,
-            ClientRole::Agent => self.lock().get(lease_id) == Some(&principal.id),
+            ClientRole::Agent => self
+                .lock()
+                .owners
+                .get(lease_id)
+                .is_some_and(|rec| rec.principal_id == principal.id),
         }
     }
 
@@ -224,7 +255,9 @@ impl LeaseOwnership {
                         }
                     }
                 }
-                DaemonRequest::PauseForHuman { .. } | DaemonRequest::ResumeAgent { .. } => {
+                DaemonRequest::PauseForHuman { .. }
+                | DaemonRequest::ResumeAgent { .. }
+                | DaemonRequest::ResumeTakeover { .. } => {
                     forbidden("agent role cannot invoke human takeover controls")
                 }
             },
@@ -244,13 +277,15 @@ impl LeaseOwnership {
         }
     }
 
-    /// Forgets every lease that no longer appears in `devices`.
-    pub(super) fn prune_to_devices(&self, devices: &[DeviceSnapshot]) {
-        let mut map = self.lock();
-        map.retain(|lease_id, _| {
-            devices
-                .iter()
-                .any(|dev| dev.state.lease_id() == Some(lease_id))
+    /// Forgets every lease recorded at or before `snapshot_gen` that no longer appears in
+    /// `devices`, preserving leases granted concurrently after `snapshot_gen` was captured.
+    pub(super) fn prune_to_devices(&self, devices: &[DeviceSnapshot], snapshot_gen: u64) {
+        let mut guard = self.lock();
+        guard.owners.retain(|lease_id, rec| {
+            rec.grant_gen > snapshot_gen
+                || devices
+                    .iter()
+                    .any(|dev| dev.state.lease_id() == Some(lease_id))
         });
     }
 

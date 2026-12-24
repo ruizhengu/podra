@@ -4,7 +4,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::PodraError;
 use crate::types::{DeviceId, DeviceKind, DeviceOp, DeviceOpResult, SnapshotInfo, SnapshotOp};
 
-/// Handle identifying a concrete backend-managed device instance.
+/// Logical handle describing a backend-managed device (see [`DeviceBackend`] for
+/// instance-binding rules).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct DeviceHandle {
     pub id: DeviceId,
@@ -65,11 +66,13 @@ pub enum HealthState {
 ///
 /// # Instance binding
 ///
-/// A [`DeviceHandle`] names one concrete device *instance*, not just a [`DeviceId`]. Fleet can
-/// retire a device (USB unplug, emulator exit) and later manage a different instance under the
-/// same `DeviceId` while an operation authorized for the retired instance is still running.
-/// Adapters must bind each operation to the instance that existed when the call started: resolve
-/// the handle to its instance before the first `.await`, and fail with
+/// A [`DeviceHandle`] carries only `id`, `kind`, `serial`, and optional ports, so a replacement
+/// device with the same fields produces an equal handle; the handle itself does not identify a
+/// concrete instance. The underlying backend can retire a device (USB unplug, emulator exit) and
+/// surface a different instance under the same `DeviceId` while an operation authorized for the
+/// retired instance is still running (even though Fleet defers re-admitting the replacement until
+/// in-flight operations release `op_lock`). Adapters must therefore bind each operation to
+/// adapter-internal instance identity at call start — before the first `.await` — and fail with
 /// [`PodraError::DeviceNotFound`] rather than re-resolving `handle.id` afterwards. An adapter
 /// that looks the device up by ID after awaiting can apply a stale operation to the replacement
 /// instance, which no Fleet-side guard can undo.

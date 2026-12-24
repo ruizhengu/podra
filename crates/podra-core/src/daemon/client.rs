@@ -210,6 +210,21 @@ impl FleetControl for DaemonClient {
         .await
     }
 
+    async fn resume_takeover(
+        &self,
+        device_id: &DeviceId,
+        takeover_id: u64,
+    ) -> Result<(), PodraError> {
+        self.rpc_unit(
+            "resume_takeover",
+            DaemonRequest::ResumeTakeover {
+                device_id: device_id.clone(),
+                takeover_id,
+            },
+        )
+        .await
+    }
+
     async fn snapshot(&self, target: Target, op: SnapshotOp) -> Result<SnapshotInfo, PodraError> {
         self.rpc_expect(
             "snapshot",
