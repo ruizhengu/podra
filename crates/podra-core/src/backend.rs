@@ -1,14 +1,60 @@
+use std::fmt;
+
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::error::PodraError;
 use crate::types::{DeviceId, DeviceKind, DeviceOp, DeviceOpResult, SnapshotInfo, SnapshotOp};
 
-/// Logical handle describing a backend-managed device (see [`DeviceBackend`] for
+/// Opaque backend-minted identifier for one concrete device incarnation (e.g. ADB transport ID,
+/// emulator PID + launch nonce, or fake-backend sequence token).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct DeviceInstanceId(pub String);
+
+impl DeviceInstanceId {
+    #[must_use]
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for DeviceInstanceId {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for DeviceInstanceId {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl From<&str> for DeviceInstanceId {
+    fn from(value: &str) -> Self {
+        Self(value.to_owned())
+    }
+}
+
+impl fmt::Display for DeviceInstanceId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Logical handle identifying a backend-managed device incarnation (see [`DeviceBackend`] for
 /// instance-binding rules).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct DeviceHandle {
     pub id: DeviceId,
+    #[serde(default)]
+    pub instance_id: DeviceInstanceId,
     pub kind: DeviceKind,
     pub serial: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -66,16 +112,14 @@ pub enum HealthState {
 ///
 /// # Instance binding
 ///
-/// A [`DeviceHandle`] carries only `id`, `kind`, `serial`, and optional ports, so a replacement
-/// device with the same fields produces an equal handle; the handle itself does not identify a
-/// concrete instance. The underlying backend can retire a device (USB unplug, emulator exit) and
-/// surface a different instance under the same `DeviceId` while an operation authorized for the
-/// retired instance is still running (even though Fleet defers re-admitting the replacement until
-/// in-flight operations release `op_lock`). Adapters must therefore bind each operation to
-/// adapter-internal instance identity at call start — before the first `.await` — and fail with
-/// [`PodraError::DeviceNotFound`] rather than re-resolving `handle.id` afterwards. An adapter
-/// that looks the device up by ID after awaiting can apply a stale operation to the replacement
-/// instance, which no Fleet-side guard can undo.
+/// Adapters must mint a fresh [`DeviceHandle::instance_id`] for every concrete device incarnation
+/// returned by [`Self::discover`] or [`Self::spawn_clone`]. Whenever a backend replaces a device
+/// under the same `DeviceId`, its new `instance_id` must differ from the previous incarnation's.
+/// [`Self::terminate`], [`Self::snapshot`], [`Self::exec`], and [`Self::health_recover`] must
+/// verify `handle.instance_id` against the live instance both at call entry (before the first
+/// `.await`) and before committing post-`.await` side effects, failing with
+/// [`PodraError::DeviceNotFound`] on mismatch rather than applying a lease-authorized operation
+/// to a replacement device.
 #[async_trait]
 pub trait DeviceBackend: Send + Sync {
     async fn discover(&self) -> Result<Vec<DiscoveredDevice>, PodraError>;

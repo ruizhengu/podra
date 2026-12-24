@@ -12,10 +12,10 @@ use async_trait::async_trait;
 use podra_core::testing::{FakeDeviceBackend, FakeMemoryProbe};
 use podra_core::{
     AcquireRequest, AgentIdentity, CloneSpec, DaemonClient, DaemonHandle, DaemonServer,
-    DeviceBackend, DeviceHandle, DeviceId, DeviceKind, DeviceOp, DeviceOpResult, DeviceSpec,
-    DeviceState, DiscoveredDevice, Fleet, FleetConfig, FleetControl, FleetEvent, FleetEventKind,
-    HealthState, Lease, LeaseId, MemoryProbe, PodraError, SnapshotInfo, SnapshotOp, SpawnedDevice,
-    TakeoverTicket, Target,
+    DeviceBackend, DeviceHandle, DeviceId, DeviceInstanceId, DeviceKind, DeviceOp, DeviceOpResult,
+    DeviceSpec, DeviceState, DiscoveredDevice, Fleet, FleetConfig, FleetControl, FleetEvent,
+    FleetEventKind, HealthState, Lease, LeaseId, MemoryProbe, PodraError, ResumeMode, SnapshotInfo,
+    SnapshotOp, SpawnedDevice, TakeoverTicket, Target,
     types::{
         MAX_AGENT_NAME_BYTES, MAX_AGENT_SESSION_ID_BYTES, MAX_AGENT_WORKTREE_BYTES,
         MAX_MANAGED_DEVICES, MAX_METADATA_FIELD_BYTES, MAX_SNAPSHOTS_PER_DEVICE,
@@ -428,7 +428,7 @@ async fn scenario_human_takeover_parks_agent_allows_human_snapshot_and_resumes(
     assert_eq!(ticket.device_id, lease.device_id);
     assert_eq!(ticket.paused_lease_id, lease.id);
 
-    // Public DeviceState::HumanTakeover exposes only { paused_lease_id, agent, since_ms }.
+    // Public DeviceState::HumanTakeover exposes { paused_lease_id, agent, since_ms, takeover_id }.
     let listed = control.list_devices().await.expect("list_devices failed");
     assert_eq!(
         listed[0].state,
@@ -436,6 +436,7 @@ async fn scenario_human_takeover_parks_agent_allows_human_snapshot_and_resumes(
             paused_lease_id: lease.id.clone(),
             agent: agent.clone(),
             since_ms: ticket.since_ms,
+            takeover_id: ticket.takeover_id,
         }
     );
 
@@ -913,6 +914,7 @@ async fn scenario_non_ephemeral_acquire_matches_spec_and_all_ops_roundtrip(
     backend.add_discovered_device(DiscoveredDevice {
         handle: DeviceHandle {
             id: emu_id.clone(),
+            instance_id: DeviceInstanceId::default(),
             kind: DeviceKind::AndroidEmulator,
             serial: "emulator-5554".to_owned(),
             console_port: Some(5554),
@@ -1043,6 +1045,7 @@ async fn scenario_non_ephemeral_acquire_filters_by_snapshot_name(
     backend.add_discovered_device(DiscoveredDevice {
         handle: DeviceHandle {
             id: emu_id.clone(),
+            instance_id: DeviceInstanceId::default(),
             kind: DeviceKind::AndroidEmulator,
             serial: "emulator-5554".to_owned(),
             console_port: Some(5554),
@@ -3004,6 +3007,7 @@ async fn scenario_duplicate_clone_retains_ports_until_terminate_succeeds_and_ret
     backend.add_discovered_device(DiscoveredDevice {
         handle: DeviceHandle {
             id: DeviceId::new("emu-clone-1"),
+            instance_id: DeviceInstanceId::default(),
             kind: DeviceKind::AndroidEmulator,
             serial: "emulator-9000".to_owned(),
             console_port: Some(9000),
@@ -3151,6 +3155,7 @@ async fn scenario_snapshot_save_enforces_per_device_snapshot_cap(
     backend.add_discovered_device(DiscoveredDevice {
         handle: DeviceHandle {
             id: dev_id.clone(),
+            instance_id: DeviceInstanceId::default(),
             kind: DeviceKind::AndroidEmulator,
             serial: "emulator-5590".to_owned(),
             console_port: Some(5590),
@@ -3278,8 +3283,11 @@ impl FleetControl for QueueObservingFleet {
         &self,
         device_id: &DeviceId,
         takeover_id: u64,
+        mode: ResumeMode,
     ) -> Result<(), PodraError> {
-        self.inner.resume_takeover(device_id, takeover_id).await
+        self.inner
+            .resume_takeover(device_id, takeover_id, mode)
+            .await
     }
 
     async fn snapshot(&self, target: Target, op: SnapshotOp) -> Result<SnapshotInfo, PodraError> {
@@ -3472,6 +3480,7 @@ fn emulator_device(snapshots: &[&str]) -> DiscoveredDevice {
     DiscoveredDevice {
         handle: DeviceHandle {
             id: DeviceId::new("emu-reconnect"),
+            instance_id: DeviceInstanceId::default(),
             kind: DeviceKind::AndroidEmulator,
             serial: "emulator-5554".to_owned(),
             console_port: Some(5554),
@@ -3664,6 +3673,7 @@ async fn in_process_fake_backend_rejects_late_ops_for_replaced_instance() {
     let make = |snaps: Vec<String>| DiscoveredDevice {
         handle: DeviceHandle {
             id: dev_id.clone(),
+            instance_id: DeviceInstanceId::default(),
             kind: DeviceKind::AndroidEmulator,
             serial: "emulator-5554".to_owned(),
             console_port: Some(5554),
@@ -3705,11 +3715,11 @@ async fn in_process_fake_backend_rejects_late_ops_for_replaced_instance() {
         .expect("list new");
     assert_eq!(new_info.snapshots, vec!["fresh".to_owned()]);
 
-    // The same holds for `exec`: an operation started against the old instance must not run
+    // The same holds for `exec`: an operation started against the current instance must not run
     // against the replacement that afterwards answers to the same DeviceId.
     let exec_gate = backend.arm_exec_gate();
     let b3 = Arc::clone(&backend);
-    let h3 = old_handle.clone();
+    let h3 = new_handle.clone();
     let old_exec = tokio::spawn(async move {
         b3.exec(
             &h3,
@@ -3723,7 +3733,7 @@ async fn in_process_fake_backend_rejects_late_ops_for_replaced_instance() {
         .await
         .expect("exec entered");
     backend.remove_discovered_device(&dev_id);
-    backend.add_discovered_device(make(vec!["newest".to_owned()]));
+    let newest_handle = backend.add_discovered_device(make(vec!["newest".to_owned()]));
     exec_gate.release();
 
     let exec_res = old_exec.await.expect("join exec");
@@ -3734,10 +3744,10 @@ async fn in_process_fake_backend_rejects_late_ops_for_replaced_instance() {
         backend.executed_ops()
     );
 
-    // ...and for `terminate`: tearing down the old instance must not remove the replacement.
+    // ...and for `terminate`: tearing down a replaced instance must not remove the replacement.
     let terminate_gate = backend.arm_terminate_gate();
     let b4 = Arc::clone(&backend);
-    let h4 = old_handle.clone();
+    let h4 = newest_handle.clone();
     let old_terminate = tokio::spawn(async move { b4.terminate(&h4).await });
     tokio::time::timeout(Duration::from_secs(2), terminate_gate.wait_entered())
         .await
@@ -3930,6 +3940,7 @@ fn usb_device(
     DiscoveredDevice {
         handle: DeviceHandle {
             id: DeviceId::new(id),
+            instance_id: DeviceInstanceId::default(),
             kind: DeviceKind::AndroidUsb,
             serial: serial.into(),
             console_port: None,
@@ -4341,7 +4352,7 @@ async fn scenario_resume_takeover_ignores_superseded_takeover_id(control: Arc<dy
     assert!(ticket_a.takeover_id > 0);
 
     control
-        .resume_takeover(&lease.device_id, ticket_a.takeover_id)
+        .resume_takeover(&lease.device_id, ticket_a.takeover_id, ResumeMode::IfMatch)
         .await
         .expect("resume_takeover matching A must succeed");
 
@@ -4354,7 +4365,11 @@ async fn scenario_resume_takeover_ignores_superseded_takeover_id(control: Arc<dy
     // A stale compensation call carrying ticket A's generation must fail with NotInHumanTakeover
     // and leave takeover B active.
     let stale_err = control
-        .resume_takeover(&lease.device_id, ticket_a.takeover_id)
+        .resume_takeover(
+            &lease.device_id,
+            ticket_a.takeover_id,
+            ResumeMode::IfUnclaimed,
+        )
         .await
         .expect_err("stale takeover_id must not resume newer takeover B");
     assert_eq!(
@@ -4366,12 +4381,15 @@ async fn scenario_resume_takeover_ignores_superseded_takeover_id(control: Arc<dy
 
     let devices = control.list_devices().await.expect("list_devices failed");
     assert!(
-        matches!(devices[0].state, DeviceState::HumanTakeover { .. }),
-        "takeover B must remain active after stale resume_takeover(A)"
+        matches!(
+            devices[0].state,
+            DeviceState::HumanTakeover { takeover_id, .. } if takeover_id == ticket_b.takeover_id
+        ),
+        "takeover B must remain active with visible takeover_id after stale resume_takeover(A)"
     );
 
     control
-        .resume_takeover(&lease.device_id, ticket_b.takeover_id)
+        .resume_takeover(&lease.device_id, ticket_b.takeover_id, ResumeMode::IfMatch)
         .await
         .expect("resume_takeover matching B must succeed");
     let devices = control.list_devices().await.expect("list_devices failed");
@@ -4454,6 +4472,7 @@ async fn scenario_refresh_detaches_before_capacity_check_and_preserves_excluded_
     backend.add_discovered_device(DiscoveredDevice {
         handle: DeviceHandle {
             id: overflow_id.clone(),
+            instance_id: DeviceInstanceId::default(),
             kind: DeviceKind::AndroidEmulator,
             serial: "emulator-5554".to_owned(),
             console_port: Some(5554),
@@ -4503,6 +4522,7 @@ async fn scenario_refresh_detaches_before_capacity_check_and_preserves_excluded_
     backend.add_discovered_device(DiscoveredDevice {
         handle: DeviceHandle {
             id: oversized_id.clone(),
+            instance_id: DeviceInstanceId::default(),
             kind: DeviceKind::AndroidEmulator,
             serial: "emulator-5556".to_owned(),
             console_port: Some(5556),
@@ -4585,4 +4605,175 @@ async fn daemon_refresh_detaches_before_capacity_check_and_preserves_excluded_po
     )
     .await;
     harness.shutdown().await;
+}
+
+async fn scenario_takeover_compensation_does_not_undo_claimed_takeover(
+    control: Arc<dyn FleetControl>,
+) {
+    let lease = control
+        .acquire(AcquireRequest::ephemeral(AgentIdentity::new("agent")))
+        .await
+        .expect("acquire");
+    let ticket = control
+        .pause_for_human(&lease.device_id)
+        .await
+        .expect("pause_for_human");
+
+    // A second operator relies on the published takeover by running a Target::Human operation.
+    control
+        .exec(Target::Human(lease.device_id.clone()), DeviceOp::Screenshot)
+        .await
+        .expect("human op during takeover");
+
+    // Delayed compensation for the first caller (`ResumeMode::IfUnclaimed`) must NOT wake the agent.
+    let err = control
+        .resume_takeover(
+            &lease.device_id,
+            ticket.takeover_id,
+            ResumeMode::IfUnclaimed,
+        )
+        .await
+        .expect_err("IfUnclaimed resume must reject an already-claimed takeover");
+    assert_eq!(
+        err,
+        PodraError::TakeoverAlreadyClaimed {
+            device_id: lease.device_id.clone(),
+            takeover_id: ticket.takeover_id,
+        }
+    );
+
+    let devices = control.list_devices().await.expect("list_devices");
+    assert!(matches!(
+        devices[0].state,
+        DeviceState::HumanTakeover { takeover_id, .. } if takeover_id == ticket.takeover_id
+    ));
+
+    // Conditional recovery with `IfMatch` still succeeds.
+    control
+        .resume_takeover(&lease.device_id, ticket.takeover_id, ResumeMode::IfMatch)
+        .await
+        .expect("IfMatch resume must succeed on claimed takeover");
+}
+
+#[tokio::test]
+async fn in_process_takeover_compensation_does_not_undo_claimed_takeover() {
+    let harness = InProcessHarness::new(16 * GIB);
+    scenario_takeover_compensation_does_not_undo_claimed_takeover(harness.control()).await;
+}
+
+#[tokio::test]
+async fn daemon_takeover_compensation_does_not_undo_claimed_takeover() {
+    let harness = DaemonHarness::new(16 * GIB);
+    scenario_takeover_compensation_does_not_undo_claimed_takeover(harness.client()).await;
+    harness.shutdown().await;
+}
+
+async fn scenario_agent_release_fails_fast_during_human_op_in_takeover(
+    control: Arc<dyn FleetControl>,
+    backend: Arc<FakeDeviceBackend>,
+) {
+    let lease = control
+        .acquire(AcquireRequest::ephemeral(AgentIdentity::new("agent")))
+        .await
+        .expect("acquire");
+    control
+        .pause_for_human(&lease.device_id)
+        .await
+        .expect("pause_for_human");
+
+    let gate = backend.arm_exec_gate();
+    let ctrl_human = Arc::clone(&control);
+    let dev_id = lease.device_id.clone();
+    let human_task = tokio::spawn(async move {
+        ctrl_human
+            .exec(Target::Human(dev_id), DeviceOp::UiTree)
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), gate.wait_entered())
+        .await
+        .expect("human op did not enter backend");
+
+    // Agent release must return PausedByHuman immediately without waiting for `op_lock`.
+    let release_err = tokio::time::timeout(Duration::from_millis(250), control.release(&lease.id))
+        .await
+        .expect("agent release blocked on op_lock instead of failing fast with PausedByHuman")
+        .expect_err("release during takeover must fail");
+    assert!(matches!(
+        release_err,
+        PodraError::PausedByHuman { ref device_id, .. } if *device_id == lease.device_id
+    ));
+
+    gate.release();
+    human_task
+        .await
+        .expect("human task panicked")
+        .expect("human op failed");
+}
+
+#[tokio::test]
+async fn in_process_agent_release_fails_fast_during_human_op_in_takeover() {
+    let harness = InProcessHarness::new(16 * GIB);
+    scenario_agent_release_fails_fast_during_human_op_in_takeover(
+        harness.control(),
+        Arc::clone(&harness.backend),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn daemon_agent_release_fails_fast_during_human_op_in_takeover() {
+    let harness = DaemonHarness::new(16 * GIB);
+    scenario_agent_release_fails_fast_during_human_op_in_takeover(
+        harness.client(),
+        Arc::clone(&harness.backend),
+    )
+    .await;
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn in_process_backend_rejects_snapshot_after_pre_entry_replacement_without_absence() {
+    let harness = InProcessHarness::new(16 * GIB);
+    let dev_id = DeviceId::new("emu-reconnect");
+    harness
+        .backend
+        .add_discovered_device(emulator_device(&["old"]));
+    let lease = harness
+        .fleet
+        .bind_agent(AgentIdentity::new("agent"), &dev_id)
+        .await
+        .expect("bind_agent");
+
+    // Replace the device under the same DeviceId BEFORE calling snapshot, with NO refresh/absence.
+    harness
+        .backend
+        .add_discovered_device(emulator_device(&["replacement_clean"]));
+
+    let err = harness
+        .fleet
+        .snapshot(
+            Target::Lease(lease.id),
+            SnapshotOp::Save {
+                name: "stale_save".to_owned(),
+            },
+        )
+        .await
+        .expect_err("snapshot must fail with DeviceNotFound when instance_id changed pre-entry");
+    assert_eq!(
+        err,
+        PodraError::DeviceNotFound {
+            device_id: dev_id.clone(),
+        }
+    );
+
+    // Refresh sees the changed instance_id, detaches the old record, and admits the replacement.
+    harness
+        .fleet
+        .refresh_devices()
+        .await
+        .expect("refresh_devices");
+    let listed = harness.fleet.list_devices().await.expect("list_devices");
+    assert_eq!(listed.len(), 1);
+    assert!(matches!(listed[0].state, DeviceState::Idle));
+    assert_eq!(listed[0].snapshots, vec!["replacement_clean".to_owned()]);
 }

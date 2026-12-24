@@ -255,6 +255,10 @@ pub enum DeviceState {
         paused_lease_id: LeaseId,
         agent: AgentIdentity,
         since_ms: u64,
+        /// Monotonic identifier for this specific takeover transition so operators and recovery
+        /// logic can conditionally resume the exact pause they observed.
+        #[serde(default)]
+        takeover_id: u64,
     },
 }
 
@@ -492,6 +496,18 @@ pub enum DeviceOpResult {
 }
 
 /// Receipt returned when a human pauses an agent and takes over a device.
+/// Precondition checked atomically by `FleetControl::resume_takeover`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResumeMode {
+    /// Resume whenever the active takeover ID matches.
+    #[default]
+    IfMatch,
+    /// Resume only if the matching takeover has not yet been used by any `Target::Human`
+    /// operation; otherwise return [`crate::PodraError::TakeoverAlreadyClaimed`].
+    IfUnclaimed,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TakeoverTicket {
     pub device_id: DeviceId,
@@ -534,6 +550,8 @@ pub enum FleetEventKind {
         agent: Option<AgentIdentity>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         since_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        takeover_id: Option<u64>,
     },
     AgentActionParked {
         device_id: DeviceId,

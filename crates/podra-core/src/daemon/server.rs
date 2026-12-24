@@ -10,13 +10,13 @@ use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{Notify, broadcast, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, broadcast, watch};
 use tokio::task::JoinSet;
 
 use crate::daemon::auth::{DaemonAuth, LeaseOwnership, Principal};
 use crate::daemon::protocol::{
-    DaemonRequest, DaemonResponse, DaemonResult, EventStreamFrame, RequestEnvelope, encode_frame,
-    read_frame, write_encoded_frame, write_frame,
+    ClientAck, DaemonRequest, DaemonResponse, DaemonResult, EventStreamFrame, RequestEnvelope,
+    encode_frame, read_frame, write_encoded_frame, write_frame,
 };
 use crate::daemon::trust::{
     current_euid, require_owner, validate_socket_parent_dir, verify_peer_credentials,
@@ -24,7 +24,7 @@ use crate::daemon::trust::{
 use crate::daemon::{SOCKET_DIR_MODE, SOCKET_FILE_MODE};
 use crate::error::PodraError;
 use crate::fleet::FleetControl;
-use crate::types::{DeviceId, DeviceState, FleetEventKind, LeaseId};
+use crate::types::{DeviceId, DeviceState, FleetEventKind, LeaseId, ResumeMode};
 
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
@@ -37,6 +37,29 @@ const COMPENSATION_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
 /// `COMPENSATION_MAX_BACKGROUND_ATTEMPTS`, so a follow-up that keeps failing is not retried forever.
 const COMPENSATION_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 const COMPENSATION_MAX_BACKGROUND_ATTEMPTS: u32 = 5;
+/// Timeout waiting for `DaemonClient`'s post-decode `ClientAck` on receipt-bearing responses.
+const CLIENT_ACK_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Connection admission and initial-read limits for [`DaemonServer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DaemonLimits {
+    /// Maximum concurrent Unix-socket connections (including active `subscribe()` streams).
+    pub max_connections: usize,
+    /// Maximum concurrent connections waiting to read and authenticate their initial request.
+    pub max_pending_auth: usize,
+    /// Deadline for reading the initial request frame after accepting a connection.
+    pub initial_read_timeout: Duration,
+}
+
+impl Default for DaemonLimits {
+    fn default() -> Self {
+        Self {
+            max_connections: 128,
+            max_pending_auth: 32,
+            initial_read_timeout: Duration::from_secs(5),
+        }
+    }
+}
 
 /// Follow-up that undoes a committed state change whose response never reached the client.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,12 +90,16 @@ struct QueuedCompensation {
 struct ServerContext {
     fleet: Arc<dyn FleetControl>,
     auth: Option<Arc<DaemonAuth>>,
-    lease_owners: LeaseOwnership,
+    /// Shared from `DaemonAuth` when auth is enabled so cleanly replacing `DaemonServer` over
+    /// the same live `Fleet` preserves active Agent lease ownership.
+    lease_owners: Arc<LeaseOwnership>,
+    limits: DaemonLimits,
+    pending_auth_sem: Arc<Semaphore>,
     /// Wakes the coalesced ownership reconciler on lifecycle retirement events and delayed grants.
     reconcile_notify: Notify,
     /// Follow-ups waiting for completion or background retry. An entry is recorded BEFORE any
-    /// interruptible `.await` (including writing the response frame) and stays here until resolved
-    /// or confirmed written, so shutdown abort loses nothing.
+    /// interruptible `.await` (including writing the response frame and awaiting `ClientAck`) and
+    /// stays here until resolved or acknowledged, so shutdown abort loses nothing.
     pending_compensations: StdMutex<Vec<QueuedCompensation>>,
     /// Set while a background retry is running, so follow-ups are never retried concurrently.
     compensation_retry_running: AtomicBool,
@@ -254,11 +281,17 @@ impl ServerContext {
             PendingCompensation::ResumeTakeover {
                 device_id,
                 takeover_id,
-            } => match self.fleet.resume_takeover(device_id, *takeover_id).await {
+            } => match self
+                .fleet
+                .resume_takeover(device_id, *takeover_id, ResumeMode::IfUnclaimed)
+                .await
+            {
                 Ok(())
-                | Err(PodraError::NotInHumanTakeover { .. } | PodraError::DeviceNotFound { .. }) => {
-                    true
-                }
+                | Err(
+                    PodraError::NotInHumanTakeover { .. }
+                    | PodraError::TakeoverAlreadyClaimed { .. }
+                    | PodraError::DeviceNotFound { .. },
+                ) => true,
                 Err(err) => {
                     tracing::warn!(
                         %device_id,
@@ -371,6 +404,7 @@ pub struct DaemonServer {
     listener: UnixListener,
     fleet: Arc<dyn FleetControl>,
     auth: Option<Arc<DaemonAuth>>,
+    limits: DaemonLimits,
     _cleanup: SocketCleanupGuard,
 }
 
@@ -502,6 +536,7 @@ impl DaemonServer {
             listener,
             fleet,
             auth: None,
+            limits: DaemonLimits::default(),
             _cleanup: cleanup,
         })
     }
@@ -510,6 +545,17 @@ impl DaemonServer {
     #[must_use]
     pub fn with_auth(mut self, auth: DaemonAuth) -> Self {
         self.auth = Some(Arc::new(auth));
+        self
+    }
+
+    /// Overrides connection admission and initial-read timeout limits.
+    #[must_use]
+    pub fn with_limits(mut self, limits: DaemonLimits) -> Self {
+        self.limits = DaemonLimits {
+            max_connections: limits.max_connections.max(1),
+            max_pending_auth: limits.max_pending_auth.max(1),
+            initial_read_timeout: limits.initial_read_timeout.max(Duration::from_millis(10)),
+        };
         self
     }
 
@@ -538,17 +584,24 @@ impl DaemonServer {
             listener,
             fleet,
             auth,
+            limits,
             _cleanup,
             ..
         } = self;
+        let lease_owners = auth
+            .as_ref()
+            .map_or_else(|| Arc::new(LeaseOwnership::default()), |a| a.lease_owners());
         let ctx = Arc::new(ServerContext {
             fleet,
             auth,
-            lease_owners: LeaseOwnership::default(),
+            lease_owners,
+            limits,
+            pending_auth_sem: Arc::new(Semaphore::new(limits.max_pending_auth)),
             reconcile_notify: Notify::new(),
             pending_compensations: StdMutex::new(Vec::new()),
             compensation_retry_running: AtomicBool::new(false),
         });
+        let conn_sem = Arc::new(Semaphore::new(limits.max_connections));
         // When token auth is enabled, subscribe to Fleet's lifecycle events so expired or
         // detached leases are retired from `lease_owners` even without client `list_devices` calls.
         let mut auth_events_rx = if ctx.auth.is_some() {
@@ -559,6 +612,9 @@ impl DaemonServer {
         let expected_uid = current_euid();
         let mut connections: JoinSet<()> = JoinSet::new();
         if ctx.auth.is_some() {
+            // Run one startup reconciliation so leases that expired between replacement servers
+            // are pruned immediately even if no new events arrive.
+            ctx.reconcile_notify.notify_one();
             let ctx = Arc::clone(&ctx);
             let mut reconcile_shutdown = shutdown.clone();
             connections.spawn(async move {
@@ -629,6 +685,11 @@ impl DaemonServer {
                 accepted = listener.accept() => {
                     match accepted {
                         Ok((stream, _addr)) => {
+                            let Ok(conn_permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+                                tracing::warn!("dropping daemon connection: max_connections limit reached");
+                                drop(stream);
+                                continue;
+                            };
                             if let Err(err) = verify_peer_credentials(&stream, expected_uid) {
                                 tracing::warn!(error = %err, "rejected unauthorized daemon peer connection");
                                 continue;
@@ -636,6 +697,7 @@ impl DaemonServer {
                             let ctx = Arc::clone(&ctx);
                             let conn_shutdown = shutdown.clone();
                             connections.spawn(async move {
+                                let _conn_permit = conn_permit;
                                 if let Err(err) = handle_connection(stream, ctx, conn_shutdown).await {
                                     tracing::debug!(error = %err, "daemon client connection ended with error");
                                 }
@@ -816,10 +878,34 @@ async fn handle_connection(
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
 
+    let pending_auth_permit: OwnedSemaphorePermit =
+        match Arc::clone(&ctx.pending_auth_sem).try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                let error = PodraError::Transport {
+                    message: "daemon pending-auth connection limit reached".to_owned(),
+                };
+                let _ = tokio::time::timeout(
+                    ctx.limits.initial_read_timeout,
+                    write_frame(&mut write_half, &DaemonResponse::Err { error }),
+                )
+                .await;
+                return Ok(());
+            }
+        };
+
     let read_res = tokio::select! {
         biased;
         () = wait_for_shutdown(&mut shutdown) => return Ok(()),
-        res = read_frame::<_, RequestEnvelope>(&mut reader) => res,
+        res = tokio::time::timeout(
+            ctx.limits.initial_read_timeout,
+            read_frame::<_, RequestEnvelope>(&mut reader),
+        ) => match res {
+            Ok(inner) => inner,
+            Err(_) => Err(PodraError::Protocol {
+                message: "timed out waiting for initial daemon request frame".to_owned(),
+            }),
+        },
     };
 
     let envelope = match read_res {
@@ -839,6 +925,8 @@ async fn handle_connection(
             return Ok(());
         }
     };
+    // Release the pre-auth slot before entering long-lived subscriptions or parked calls.
+    drop(pending_auth_permit);
 
     if matches!(envelope.request, DaemonRequest::Subscribe) {
         match ctx.fleet.subscribe().await {
@@ -894,16 +982,24 @@ async fn handle_connection(
         return Ok(());
     }
 
-    let response = tokio::select! {
-        biased;
-        res = dispatch_request(&ctx, principal, envelope.request) => match res {
-            Ok(payload) => DaemonResponse::Ok { payload },
-            Err(error) => DaemonResponse::Err { error },
-        },
-        () = wait_for_shutdown(&mut shutdown) => return Ok(()),
+    let dispatch_result = if envelope.request.requires_receipt_ack() {
+        // Let committing dispatches finish within the server's drain timeout so wrapped
+        // `FleetControl` implementations that commit before returning still record ownership
+        // or enqueue compensation.
+        dispatch_request(&ctx, principal, envelope.request).await
+    } else {
+        tokio::select! {
+            biased;
+            res = dispatch_request(&ctx, principal, envelope.request) => res,
+            () = wait_for_shutdown(&mut shutdown) => return Ok(()),
+        }
+    };
+    let response = match dispatch_result {
+        Ok(payload) => DaemonResponse::Ok { payload },
+        Err(error) => DaemonResponse::Err { error },
     };
     // Queue compensation BEFORE encoding or awaiting the socket write so a shutdown abort during
-    // response delivery still leaves the committed lease or takeover queued for the final flush.
+    // response delivery or ClientAck wait still leaves the committed lease or takeover queued.
     let pending_action = ServerContext::compensation_action(&response);
     let inline_guard = pending_action.as_ref().map(|action| {
         ctx.queue_compensation(action.clone(), true);
@@ -923,7 +1019,29 @@ async fn handle_connection(
                 return Err(write_err);
             }
             if let Some(action) = &pending_action {
-                ctx.remove_compensation(action);
+                let acked = tokio::select! {
+                    biased;
+                    res = tokio::time::timeout(
+                        CLIENT_ACK_TIMEOUT,
+                        read_frame::<_, ClientAck>(&mut reader),
+                    ) => res.is_ok_and(|inner| matches!(inner, Ok(Some(ClientAck)))),
+                    () = wait_for_shutdown(&mut shutdown) => {
+                        // One brief non-stalling grace read lets an already-written ClientAck
+                        // settle before shutdown treats the receipt as unacknowledged.
+                        tokio::time::timeout(
+                            Duration::from_millis(25),
+                            read_frame::<_, ClientAck>(&mut reader),
+                        )
+                        .await
+                        .is_ok_and(|inner| matches!(inner, Ok(Some(ClientAck))))
+                    }
+                };
+                if acked {
+                    ctx.remove_compensation(action);
+                } else {
+                    ctx.run_inline_compensation(action, "missing client receipt ack")
+                        .await;
+                }
             }
             Ok(())
         }
@@ -1010,8 +1128,9 @@ async fn dispatch_request(
         DaemonRequest::ResumeTakeover {
             device_id,
             takeover_id,
+            mode,
         } => {
-            fleet.resume_takeover(&device_id, takeover_id).await?;
+            fleet.resume_takeover(&device_id, takeover_id, mode).await?;
             Ok(DaemonResult::Unit)
         }
         DaemonRequest::Snapshot { target, op } => {
@@ -1090,8 +1209,11 @@ mod tests {
             &self,
             device_id: &DeviceId,
             takeover_id: u64,
+            mode: ResumeMode,
         ) -> Result<(), PodraError> {
-            self.inner().resume_takeover(device_id, takeover_id).await
+            self.inner()
+                .resume_takeover(device_id, takeover_id, mode)
+                .await
         }
         async fn snapshot(
             &self,
@@ -1144,8 +1266,9 @@ mod tests {
             &self,
             device_id: &DeviceId,
             takeover_id: u64,
+            mode: ResumeMode,
         ) -> Result<(), PodraError> {
-            self.0.resume_takeover(device_id, takeover_id).await
+            self.0.resume_takeover(device_id, takeover_id, mode).await
         }
         async fn snapshot(
             &self,
@@ -1205,6 +1328,7 @@ mod tests {
             &self,
             device_id: &DeviceId,
             _takeover_id: u64,
+            _mode: ResumeMode,
         ) -> Result<(), PodraError> {
             Err(PodraError::DeviceNotFound {
                 device_id: device_id.clone(),
@@ -2742,12 +2866,15 @@ mod tests {
                 &self,
                 device_id: &DeviceId,
                 takeover_id: u64,
+                mode: ResumeMode,
             ) -> Result<(), PodraError> {
                 if self.hang_first_resume.swap(false, Ordering::SeqCst) {
                     self.inline_resume_entered.notify_waiters();
                     std::future::pending::<()>().await;
                 }
-                self.inner.resume_takeover(device_id, takeover_id).await
+                self.inner
+                    .resume_takeover(device_id, takeover_id, mode)
+                    .await
             }
         }
 
@@ -2910,13 +3037,17 @@ mod tests {
                 &self,
                 device_id: &DeviceId,
                 takeover_id: u64,
+                mode: ResumeMode,
             ) -> Result<(), PodraError> {
                 let gated = self.gate_once.swap(false, Ordering::SeqCst);
                 if gated {
                     self.entered.notify_waiters();
                     self.release.notified().await;
                 }
-                let res = self.inner.resume_takeover(device_id, takeover_id).await;
+                let res = self
+                    .inner
+                    .resume_takeover(device_id, takeover_id, mode)
+                    .await;
                 if gated {
                     self.completed.notify_waiters();
                 }
@@ -3372,5 +3503,150 @@ mod tests {
             released_last.load(Ordering::SeqCst),
             "12th queued item must still receive its slice within the shutdown flush budget"
         );
+    }
+
+    #[tokio::test]
+    async fn daemon_auth_preserves_lease_ownership_across_server_replacement() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let sock = temp_dir.path().join("auth-replace.sock");
+        let backend = Arc::new(FakeDeviceBackend::new());
+        let fleet = new_test_fleet(Arc::clone(&backend));
+
+        let mut auth = DaemonAuth::new();
+        let agent_tok = auth.issue_token(ClientRole::Agent);
+
+        let server_v1 =
+            DaemonServer::bind(sock.clone(), Arc::clone(&fleet) as Arc<dyn FleetControl>)
+                .expect("bind v1")
+                .with_auth(auth.clone())
+                .spawn();
+
+        let client = DaemonClient::new(sock.clone()).with_auth_token(agent_tok);
+        let lease = client
+            .acquire(AcquireRequest::ephemeral(AgentIdentity::new("persistent")))
+            .await
+            .expect("acquire on v1");
+
+        server_v1.shutdown().await.expect("shutdown v1");
+
+        let server_v2 = DaemonServer::bind(sock, Arc::clone(&fleet) as Arc<dyn FleetControl>)
+            .expect("bind v2")
+            .with_auth(auth)
+            .spawn();
+
+        client
+            .exec(Target::Lease(lease.id.clone()), DeviceOp::Screenshot)
+            .await
+            .expect("agent must retain access to acknowledged lease after server replacement");
+        client
+            .release(&lease.id)
+            .await
+            .expect("agent must still be able to release lease after server replacement");
+
+        server_v2.shutdown().await.expect("shutdown v2");
+    }
+
+    #[tokio::test]
+    async fn daemon_compensates_takeover_when_client_drops_before_sending_ack() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let sock = temp_dir.path().join("takeover-no-ack.sock");
+        let backend = Arc::new(FakeDeviceBackend::new());
+        let fleet = new_test_fleet(Arc::clone(&backend));
+        let handle = DaemonServer::bind(sock.clone(), Arc::clone(&fleet) as Arc<dyn FleetControl>)
+            .expect("bind")
+            .spawn();
+
+        let lease = fleet
+            .acquire(AcquireRequest::ephemeral(AgentIdentity::new("claude")))
+            .await
+            .expect("acquire");
+
+        let stream = UnixStream::connect(&sock).await.expect("connect");
+        let (read_half, mut write_half) = stream.into_split();
+        let mut reader = BufReader::new(read_half);
+        write_frame(
+            &mut write_half,
+            &RequestEnvelope::new(
+                DaemonRequest::PauseForHuman {
+                    device_id: lease.device_id.clone(),
+                },
+                None,
+            ),
+        )
+        .await
+        .expect("write pause");
+
+        // Read the complete TakeoverTicket (proving the socket write SUCCEEDED), then drop the
+        // connection WITHOUT sending ClientAck.
+        let resp = read_frame::<_, DaemonResponse>(&mut reader)
+            .await
+            .expect("read response")
+            .expect("expected takeover response");
+        assert!(matches!(
+            resp,
+            DaemonResponse::Ok {
+                payload: DaemonResult::Takeover(_)
+            }
+        ));
+        drop((reader, write_half));
+
+        wait_until(
+            "server compensates takeover when ClientAck is missing",
+            || async {
+                fleet.list_devices().await.is_ok_and(|devices| {
+                    matches!(
+                        devices.as_slice(),
+                        [DeviceSnapshot {
+                            state: DeviceState::AgentBound { .. },
+                            ..
+                        }]
+                    )
+                })
+            },
+        )
+        .await;
+
+        handle.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn daemon_enforces_connection_limit_and_initial_read_timeout() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let sock = temp_dir.path().join("limits.sock");
+        let fleet = new_test_fleet(Arc::new(FakeDeviceBackend::new()));
+        let handle = DaemonServer::bind(sock.clone(), fleet)
+            .expect("bind")
+            .with_limits(DaemonLimits {
+                max_connections: 2,
+                max_pending_auth: 1,
+                initial_read_timeout: Duration::from_millis(80),
+            })
+            .spawn();
+
+        // 1. A silent client must time out promptly with a Protocol error.
+        let silent = UnixStream::connect(&sock).await.expect("connect silent");
+        let (read_half, _write_half) = silent.into_split();
+        let mut reader = BufReader::new(read_half);
+        let resp = tokio::time::timeout(
+            Duration::from_secs(2),
+            read_frame::<_, DaemonResponse>(&mut reader),
+        )
+        .await
+        .expect("initial read timeout did not fire")
+        .expect("read error")
+        .expect("expected error frame");
+        assert!(matches!(
+            resp,
+            DaemonResponse::Err {
+                error: PodraError::Protocol { .. }
+            }
+        ));
+
+        // 2. Once the timed-out slot is released, a normal client still succeeds.
+        let client = DaemonClient::new(sock);
+        let devices = client.list_devices().await.expect("client list_devices");
+        assert!(devices.is_empty());
+
+        handle.shutdown().await.expect("shutdown");
     }
 }

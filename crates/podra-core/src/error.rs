@@ -22,6 +22,14 @@ pub enum PodraError {
     #[error("device {device_id} is not under human takeover")]
     NotInHumanTakeover { device_id: DeviceId },
 
+    #[error(
+        "human takeover {takeover_id} on device {device_id} has already been claimed by an operator"
+    )]
+    TakeoverAlreadyClaimed {
+        device_id: DeviceId,
+        takeover_id: u64,
+    },
+
     #[error("invalid or expired lease: {lease_id}")]
     InvalidLease { lease_id: LeaseId },
 

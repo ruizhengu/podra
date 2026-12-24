@@ -10,16 +10,19 @@ pub mod testing;
 pub mod types;
 
 pub use backend::{
-    CloneSpec, DeviceBackend, DeviceHandle, DiscoveredDevice, HealthState, SpawnedDevice,
+    CloneSpec, DeviceBackend, DeviceHandle, DeviceInstanceId, DiscoveredDevice, HealthState,
+    SpawnedDevice,
 };
 pub use config::{FleetConfig, MemoryProbe, SystemMemoryProbe};
-pub use daemon::{AuthToken, ClientRole, DaemonAuth, DaemonClient, DaemonHandle, DaemonServer};
+pub use daemon::{
+    AuthToken, ClientRole, DaemonAuth, DaemonClient, DaemonHandle, DaemonLimits, DaemonServer,
+};
 pub use error::PodraError;
 pub use fleet::{Fleet, FleetControl};
 pub use types::{
     AcquireRequest, AgentIdentity, DeviceId, DeviceKind, DeviceOp, DeviceOpResult, DeviceSnapshot,
-    DeviceSpec, DeviceState, FleetEvent, FleetEventKind, Lease, LeaseId, SnapshotInfo, SnapshotOp,
-    TakeoverTicket, Target,
+    DeviceSpec, DeviceState, FleetEvent, FleetEventKind, Lease, LeaseId, ResumeMode, SnapshotInfo,
+    SnapshotOp, TakeoverTicket, Target,
 };
 
 /// Acquires a synchronous mutex, recovering its inner value if a previous holder panicked.

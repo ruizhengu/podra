@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -85,6 +85,9 @@ struct TokenEntry {
 #[derive(Debug, Clone, Default)]
 pub struct DaemonAuth {
     entries: Vec<TokenEntry>,
+    /// Shared across `clone()` so cleanly replacing a `DaemonServer` over the same live `Fleet`
+    /// preserves all active Agent lease ownership records.
+    lease_owners: Arc<LeaseOwnership>,
 }
 
 impl DaemonAuth {
@@ -133,6 +136,10 @@ impl DaemonAuth {
             token,
         });
         Ok(())
+    }
+
+    pub(super) fn lease_owners(&self) -> Arc<LeaseOwnership> {
+        Arc::clone(&self.lease_owners)
     }
 
     pub(super) fn authenticate(

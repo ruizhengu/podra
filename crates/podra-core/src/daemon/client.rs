@@ -8,8 +8,8 @@ use tokio::sync::broadcast;
 
 use crate::daemon::AuthToken;
 use crate::daemon::protocol::{
-    DaemonRequest, DaemonResponse, DaemonResult, EventStreamFrame, RequestEnvelope, read_frame,
-    write_frame,
+    ClientAck, DaemonRequest, DaemonResponse, DaemonResult, EventStreamFrame, RequestEnvelope,
+    read_frame, write_frame,
 };
 use crate::daemon::trust::{
     current_euid, validate_socket_file, validate_socket_parent_dir, verify_peer_credentials,
@@ -18,7 +18,7 @@ use crate::error::PodraError;
 use crate::fleet::FleetControl;
 use crate::types::{
     AcquireRequest, AgentIdentity, DeviceId, DeviceOp, DeviceOpResult, DeviceSnapshot, FleetEvent,
-    Lease, LeaseId, SnapshotInfo, SnapshotOp, TakeoverTicket, Target,
+    Lease, LeaseId, ResumeMode, SnapshotInfo, SnapshotOp, TakeoverTicket, Target,
 };
 
 const DEFAULT_CLIENT_EVENT_CAPACITY: usize = 256;
@@ -124,27 +124,29 @@ impl DaemonClient {
         }
     }
 
-    async fn rpc(&self, request: DaemonRequest) -> Result<DaemonResult, PodraError> {
-        let (payload, _, _) = self
-            .send_request(
-                request,
-                "daemon closed connection before sending a response",
-            )
-            .await?;
-        Ok(payload)
-    }
-
     async fn rpc_expect<T>(
         &self,
         method: &str,
         request: DaemonRequest,
         extract: fn(DaemonResult) -> Option<T>,
     ) -> Result<T, PodraError> {
-        let res = self.rpc(request).await?;
+        let needs_ack = request.requires_receipt_ack();
+        let (res, _, mut write_half) = self
+            .send_request(
+                request,
+                "daemon closed connection before sending a response",
+            )
+            .await?;
         let variant = res.variant_name();
-        extract(res).ok_or_else(|| PodraError::Protocol {
+        let value = extract(res).ok_or_else(|| PodraError::Protocol {
             message: format!("unexpected response variant `{variant}` for {method}"),
-        })
+        })?;
+        if needs_ack {
+            // Propagate ACK write failure so the caller never receives a receipt that the server
+            // is actively compensating/revoking because the ACK was lost.
+            write_frame(&mut write_half, &ClientAck).await?;
+        }
+        Ok(value)
     }
 
     async fn rpc_unit(&self, method: &str, request: DaemonRequest) -> Result<(), PodraError> {
@@ -245,12 +247,14 @@ impl FleetControl for DaemonClient {
         &self,
         device_id: &DeviceId,
         takeover_id: u64,
+        mode: ResumeMode,
     ) -> Result<(), PodraError> {
         self.rpc_unit(
             "resume_takeover",
             DaemonRequest::ResumeTakeover {
                 device_id: device_id.clone(),
                 takeover_id,
+                mode,
             },
         )
         .await

@@ -6,7 +6,7 @@ use super::AuthToken;
 use crate::error::PodraError;
 use crate::types::{
     AcquireRequest, AgentIdentity, DeviceId, DeviceOp, DeviceOpResult, DeviceSnapshot, FleetEvent,
-    Lease, LeaseId, SnapshotInfo, SnapshotOp, TakeoverTicket, Target,
+    Lease, LeaseId, ResumeMode, SnapshotInfo, SnapshotOp, TakeoverTicket, Target,
 };
 
 /// Maximum allowed single JSON-RPC frame size (16 MiB).
@@ -57,6 +57,8 @@ pub(super) enum DaemonRequest {
     ResumeTakeover {
         device_id: DeviceId,
         takeover_id: u64,
+        #[serde(default)]
+        mode: ResumeMode,
     },
     Snapshot {
         target: Target,
@@ -67,6 +69,17 @@ pub(super) enum DaemonRequest {
         op: DeviceOp,
     },
     Subscribe,
+}
+
+impl DaemonRequest {
+    /// Returns `true` for requests that commit a lease or takeover and require a post-decode
+    /// [`ClientAck`] before [`super::DaemonServer`] releases its pending compensation.
+    pub(super) const fn requires_receipt_ack(&self) -> bool {
+        matches!(
+            self,
+            Self::Acquire(_) | Self::BindAgent { .. } | Self::PauseForHuman { .. }
+        )
+    }
 }
 
 /// Successful payload variants returned inside [`DaemonResponse::Ok`].
@@ -103,6 +116,12 @@ pub(super) enum DaemonResponse {
     Ok { payload: DaemonResult },
     Err { error: PodraError },
 }
+
+/// Acknowledgment sent by [`super::DaemonClient`] after decoding a receipt-bearing response
+/// (`Acquire`, `BindAgent`, or `PauseForHuman`), allowing [`super::DaemonServer`] to release its
+/// pending compensation only once the caller actually holds the receipt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct ClientAck;
 
 /// Stream frame written on a subscribed Unix socket connection after `DaemonResult::Subscribed`.
 #[derive(Debug, Clone, Serialize, Deserialize)]

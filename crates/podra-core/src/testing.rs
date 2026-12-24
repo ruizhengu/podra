@@ -7,7 +7,8 @@ use async_trait::async_trait;
 use tokio::sync::Notify;
 
 use crate::backend::{
-    CloneSpec, DeviceBackend, DeviceHandle, DiscoveredDevice, HealthState, SpawnedDevice,
+    CloneSpec, DeviceBackend, DeviceHandle, DeviceInstanceId, DiscoveredDevice, HealthState,
+    SpawnedDevice,
 };
 use crate::config::MemoryProbe;
 use crate::error::PodraError;
@@ -113,7 +114,7 @@ impl Default for BackendGate {
 
 #[derive(Debug, Clone)]
 struct FakeDeviceRecord {
-    instance_id: u64,
+    instance_id: DeviceInstanceId,
     handle: DeviceHandle,
     name: String,
     api_level: Option<u32>,
@@ -148,14 +149,24 @@ struct FakeBackendState {
 
 impl FakeBackendState {
     /// A fresh identity for the device that is about to be registered.
-    fn mint_instance_id(&mut self) -> u64 {
+    fn mint_instance_id(&mut self) -> DeviceInstanceId {
         self.next_instance_id = self.next_instance_id.saturating_add(1);
-        self.next_instance_id
+        DeviceInstanceId::new(format!("fake-inst-{}", self.next_instance_id))
     }
 
-    /// The identity of the device currently registered under `id`.
-    fn instance_of(&self, id: &DeviceId) -> Option<u64> {
-        self.devices.get(id).map(|rec| rec.instance_id)
+    /// Ensures `handle` names the exact live device incarnation registered under `handle.id`.
+    fn require_instance(&self, handle: &DeviceHandle) -> Result<(), PodraError> {
+        let matches = self
+            .devices
+            .get(&handle.id)
+            .is_some_and(|rec| rec.instance_id == handle.instance_id);
+        if matches {
+            Ok(())
+        } else {
+            Err(PodraError::DeviceNotFound {
+                device_id: handle.id.clone(),
+            })
+        }
     }
 }
 
@@ -197,6 +208,7 @@ impl FakeDeviceBackend {
         self.add_discovered_device(DiscoveredDevice {
             handle: DeviceHandle {
                 id: id.into(),
+                instance_id: DeviceInstanceId::default(),
                 kind: DeviceKind::AndroidUsb,
                 serial: serial.into(),
                 console_port: None,
@@ -208,12 +220,14 @@ impl FakeDeviceBackend {
         })
     }
 
-    /// Registers a pre-existing discovered device (emulator, USB phone, or simulator).
+    /// Registers a pre-existing discovered device (emulator, USB phone, or simulator), minting a
+    /// fresh [`DeviceInstanceId`] so any replacement under the same `DeviceId` is distinct.
     pub fn add_discovered_device(&self, device: DiscoveredDevice) -> DeviceHandle {
-        let handle = device.handle;
+        let mut handle = device.handle;
         let id = handle.id.clone();
         let mut state = self.lock_state();
         let instance_id = state.mint_instance_id();
+        handle.instance_id = instance_id.clone();
         state.devices.insert(
             id,
             FakeDeviceRecord {
@@ -383,15 +397,16 @@ impl DeviceBackend for FakeDeviceBackend {
             snapshots.insert(snap);
         }
 
+        let instance_id = state.mint_instance_id();
         let handle = DeviceHandle {
             id: id.clone(),
+            instance_id: instance_id.clone(),
             kind: DeviceKind::AndroidEmulator,
             serial,
             console_port: Some(spec.console_port),
             grpc_port: Some(spec.grpc_port),
         };
 
-        let instance_id = state.mint_instance_id();
         let record = FakeDeviceRecord {
             instance_id,
             handle: handle.clone(),
@@ -416,14 +431,13 @@ impl DeviceBackend for FakeDeviceBackend {
     }
 
     async fn terminate(&self, handle: &DeviceHandle) -> Result<(), PodraError> {
-        let (delay, gate, expected_instance) = {
+        let (delay, gate) = {
             let mut state = self.lock_state();
-            let instance_id = state.instance_of(&handle.id);
-            (
-                state.terminate_delay,
-                state.terminate_gates.pop_front(),
-                instance_id,
-            )
+            // USB devices always fail below with `UnsupportedOnPhysicalDevice` so preserve that error.
+            if handle.kind != DeviceKind::AndroidUsb {
+                state.require_instance(handle)?;
+            }
+            (state.terminate_delay, state.terminate_gates.pop_front())
         };
         Self::wait_gate_and_delay(gate, delay).await;
 
@@ -437,9 +451,8 @@ impl DeviceBackend for FakeDeviceBackend {
                 operation: "terminate".to_owned(),
             });
         }
-        let matches_instance =
-            expected_instance.is_some() && state.instance_of(&handle.id) == expected_instance;
-        if matches_instance && state.devices.remove(&handle.id).is_some() {
+        state.require_instance(handle)?;
+        if state.devices.remove(&handle.id).is_some() {
             state.terminated.push(handle.id.clone());
             if let Some((probe, bytes)) = &state.memory_probe {
                 probe.add_bytes(*bytes);
@@ -463,10 +476,10 @@ impl DeviceBackend for FakeDeviceBackend {
             });
         }
 
-        let (gate, expected_instance) = {
+        let gate = {
             let mut state = self.lock_state();
-            let instance_id = state.instance_of(&handle.id);
-            (state.snapshot_gates.pop_front(), instance_id)
+            state.require_instance(handle)?;
+            state.snapshot_gates.pop_front()
         };
         Self::wait_gate_and_delay(gate, None).await;
 
@@ -474,10 +487,10 @@ impl DeviceBackend for FakeDeviceBackend {
         if let Some(err) = state.fail_next_snapshot.pop_front() {
             return Err(err);
         }
+        state.require_instance(handle)?;
         let rec = state
             .devices
             .get_mut(&handle.id)
-            .filter(|rec| Some(rec.instance_id) == expected_instance)
             .ok_or_else(|| PodraError::DeviceNotFound {
                 device_id: handle.id.clone(),
             })?;
@@ -508,10 +521,10 @@ impl DeviceBackend for FakeDeviceBackend {
         handle: &DeviceHandle,
         op: DeviceOp,
     ) -> Result<DeviceOpResult, PodraError> {
-        let (delay, gate, expected_instance) = {
+        let (delay, gate) = {
             let mut state = self.lock_state();
-            let instance_id = state.instance_of(&handle.id);
-            (state.exec_delay, state.exec_gates.pop_front(), instance_id)
+            state.require_instance(handle)?;
+            (state.exec_delay, state.exec_gates.pop_front())
         };
         Self::wait_gate_and_delay(gate, delay).await;
 
@@ -519,11 +532,7 @@ impl DeviceBackend for FakeDeviceBackend {
         if let Some(err) = state.fail_next_exec.pop_front() {
             return Err(err);
         }
-        if state.instance_of(&handle.id) != expected_instance || expected_instance.is_none() {
-            return Err(PodraError::DeviceNotFound {
-                device_id: handle.id.clone(),
-            });
-        }
+        state.require_instance(handle)?;
         state.executed_ops.push((handle.id.clone(), op.clone()));
 
         let result = match op {
@@ -558,16 +567,11 @@ impl DeviceBackend for FakeDeviceBackend {
 
     async fn health_recover(&self, handle: &DeviceHandle) -> Result<HealthState, PodraError> {
         let mut state = self.lock_state();
+        state.require_instance(handle)?;
         state.health_recover_calls.push(handle.id.clone());
         if let Some(result) = state.health_recover_result.clone() {
             return result;
         }
-        if state.devices.contains_key(&handle.id) {
-            Ok(HealthState::Recovered)
-        } else {
-            Err(PodraError::DeviceNotFound {
-                device_id: handle.id.clone(),
-            })
-        }
+        Ok(HealthState::Recovered)
     }
 }
