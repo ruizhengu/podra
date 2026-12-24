@@ -185,9 +185,7 @@ pub(super) struct LeaseOwnership {
 
 impl LeaseOwnership {
     fn lock(&self) -> MutexGuard<'_, LeaseOwnershipState> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        crate::lock_unpoisoned(&self.state)
     }
 
     /// Captures the current grant generation BEFORE reading an inventory snapshot from `Fleet`
@@ -213,7 +211,7 @@ impl LeaseOwnership {
         self.lock().owners.remove(lease_id);
     }
 
-    pub(super) fn can_access_lease(&self, principal: Principal, lease_id: &LeaseId) -> bool {
+    fn can_access_lease(&self, principal: Principal, lease_id: &LeaseId) -> bool {
         match principal.role {
             ClientRole::Human => true,
             ClientRole::Observer => false,
@@ -255,7 +253,8 @@ impl LeaseOwnership {
                         }
                     }
                 }
-                DaemonRequest::PauseForHuman { .. }
+                DaemonRequest::ForceRelease { .. }
+                | DaemonRequest::PauseForHuman { .. }
                 | DaemonRequest::ResumeAgent { .. }
                 | DaemonRequest::ResumeTakeover { .. } => {
                     forbidden("agent role cannot invoke human takeover controls")

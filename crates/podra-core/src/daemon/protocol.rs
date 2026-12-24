@@ -41,6 +41,9 @@ pub(super) enum DaemonRequest {
     Release {
         lease_id: LeaseId,
     },
+    ForceRelease {
+        lease_id: LeaseId,
+    },
     BindAgent {
         agent: AgentIdentity,
         device_id: DeviceId,

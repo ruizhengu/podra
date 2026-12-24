@@ -21,3 +21,10 @@ pub use types::{
     DeviceSpec, DeviceState, FleetEvent, FleetEventKind, Lease, LeaseId, SnapshotInfo, SnapshotOp,
     TakeoverTicket, Target,
 };
+
+/// Acquires a synchronous mutex, recovering its inner value if a previous holder panicked.
+pub(crate) fn lock_unpoisoned<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}

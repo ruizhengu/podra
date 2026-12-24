@@ -80,23 +80,22 @@ impl BackendGate {
         self.entered.notify_waiters();
     }
 
-    async fn wait_released(&self) {
-        let notified = self.release.notified();
+    async fn wait_flag(flag: &AtomicBool, notify: &Notify) {
+        let notified = notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        if !self.is_released.load(Ordering::SeqCst) {
+        if !flag.load(Ordering::SeqCst) {
             notified.await;
         }
     }
 
+    async fn wait_released(&self) {
+        Self::wait_flag(&self.is_released, &self.release).await;
+    }
+
     /// Waits until the armed backend operation has entered the backend method.
     pub async fn wait_entered(&self) {
-        let notified = self.entered.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        if !self.has_entered.load(Ordering::SeqCst) {
-            notified.await;
-        }
+        Self::wait_flag(&self.has_entered, &self.entered).await;
     }
 
     /// Allows the paused backend operation to finish.
@@ -174,9 +173,17 @@ impl FakeDeviceBackend {
     }
 
     fn lock_state(&self) -> MutexGuard<'_, FakeBackendState> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        crate::lock_unpoisoned(&self.state)
+    }
+
+    async fn wait_gate_and_delay(gate: Option<BackendGate>, delay: Option<Duration>) {
+        if let Some(gate) = gate {
+            gate.mark_entered();
+            gate.wait_released().await;
+        }
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
     }
 
     /// Registers a pre-existing physical USB device that `discover()` will report.
@@ -187,29 +194,18 @@ impl FakeDeviceBackend {
         serial: impl Into<String>,
         api_level: Option<u32>,
     ) -> DeviceHandle {
-        let id = id.into();
-        let handle = DeviceHandle {
-            id: id.clone(),
-            kind: DeviceKind::AndroidUsb,
-            serial: serial.into(),
-            console_port: None,
-            grpc_port: None,
-        };
-        let mut state = self.lock_state();
-        let instance_id = state.mint_instance_id();
-        state.devices.insert(
-            id,
-            FakeDeviceRecord {
-                instance_id,
-                handle: handle.clone(),
-                name: name.into(),
-                api_level,
-                snapshots: BTreeSet::new(),
-                active_snapshot: None,
-                discovered: true,
+        self.add_discovered_device(DiscoveredDevice {
+            handle: DeviceHandle {
+                id: id.into(),
+                kind: DeviceKind::AndroidUsb,
+                serial: serial.into(),
+                console_port: None,
+                grpc_port: None,
             },
-        );
-        handle
+            name: name.into(),
+            api_level,
+            snapshots: Vec::new(),
+        })
     }
 
     /// Registers a pre-existing discovered device (emulator, USB phone, or simulator).
@@ -365,13 +361,7 @@ impl DeviceBackend for FakeDeviceBackend {
             let mut state = self.lock_state();
             (state.spawn_delay, state.spawn_gates.pop_front())
         };
-        if let Some(gate) = gate {
-            gate.mark_entered();
-            gate.wait_released().await;
-        }
-        if let Some(delay) = delay {
-            tokio::time::sleep(delay).await;
-        }
+        Self::wait_gate_and_delay(gate, delay).await;
 
         let mut state = self.lock_state();
         if let Some(err) = state.fail_next_spawn.take() {
@@ -435,13 +425,7 @@ impl DeviceBackend for FakeDeviceBackend {
                 instance_id,
             )
         };
-        if let Some(gate) = gate {
-            gate.mark_entered();
-            gate.wait_released().await;
-        }
-        if let Some(delay) = delay {
-            tokio::time::sleep(delay).await;
-        }
+        Self::wait_gate_and_delay(gate, delay).await;
 
         let mut state = self.lock_state();
         state.terminate_attempts = state.terminate_attempts.saturating_add(1);
@@ -484,10 +468,7 @@ impl DeviceBackend for FakeDeviceBackend {
             let instance_id = state.instance_of(&handle.id);
             (state.snapshot_gates.pop_front(), instance_id)
         };
-        if let Some(gate) = gate {
-            gate.mark_entered();
-            gate.wait_released().await;
-        }
+        Self::wait_gate_and_delay(gate, None).await;
 
         let mut state = self.lock_state();
         if let Some(err) = state.fail_next_snapshot.pop_front() {
@@ -532,13 +513,7 @@ impl DeviceBackend for FakeDeviceBackend {
             let instance_id = state.instance_of(&handle.id);
             (state.exec_delay, state.exec_gates.pop_front(), instance_id)
         };
-        if let Some(gate) = gate {
-            gate.mark_entered();
-            gate.wait_released().await;
-        }
-        if let Some(delay) = delay {
-            tokio::time::sleep(delay).await;
-        }
+        Self::wait_gate_and_delay(gate, delay).await;
 
         let mut state = self.lock_state();
         if let Some(err) = state.fail_next_exec.pop_front() {

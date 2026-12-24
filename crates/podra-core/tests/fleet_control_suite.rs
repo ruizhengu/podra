@@ -750,11 +750,15 @@ async fn scenario_ephemeral_cleanup_on_release_and_ttl_expiry(
         DeviceState::HumanTakeover { .. }
     ));
 
-    // Releasing clone #3 even while paused cleans it up cleanly.
+    // Standard release refuses while paused; authorized `force_release` cleans it up cleanly.
+    assert!(matches!(
+        control.release(&lease_human_protected.id).await,
+        Err(PodraError::PausedByHuman { .. })
+    ));
     control
-        .release(&lease_human_protected.id)
+        .force_release(&lease_human_protected.id)
         .await
-        .expect("release while paused failed");
+        .expect("force_release while paused failed");
     assert_eq!(
         control
             .list_devices()
@@ -846,7 +850,7 @@ async fn scenario_spawn_failure_rolls_back_port_and_memory_reservation(
     assert_eq!(reused.serial, "emulator-5554");
 }
 
-async fn scenario_release_during_human_takeover_unblocks_parked_agent_with_invalid_lease(
+async fn scenario_force_release_during_human_takeover_unblocks_parked_agent_with_invalid_lease(
     control: Arc<dyn FleetControl>,
 ) {
     let lease = control
@@ -869,13 +873,35 @@ async fn scenario_release_during_human_takeover_unblocks_parked_agent_with_inval
     tokio::time::sleep(Duration::from_millis(30)).await;
     assert!(!parked.is_finished());
 
-    control.release(&lease.id).await.expect("release failed");
+    // Standard `release` must refuse during HumanTakeover so a suspended agent cannot abort
+    // an operator's active takeover or kill the clone underneath them.
+    let paused_err = control
+        .release(&lease.id)
+        .await
+        .expect_err("release must fail with PausedByHuman during HumanTakeover");
+    assert!(
+        matches!(
+            paused_err,
+            PodraError::PausedByHuman { ref device_id, .. } if *device_id == lease.device_id
+        ),
+        "expected PausedByHuman, got {paused_err:?}"
+    );
+    assert!(
+        !parked.is_finished(),
+        "rejected release must leave parked agent operation paused"
+    );
+
+    // Authorized human teardown via `force_release` tears down the takeover and wakes parked calls.
+    control
+        .force_release(&lease.id)
+        .await
+        .expect("force_release failed");
 
     let err = tokio::time::timeout(Duration::from_secs(2), parked)
         .await
-        .expect("parked call should wake immediately on release")
+        .expect("parked call should wake immediately on force_release")
         .expect("task panicked")
-        .expect_err("expected InvalidLease after release");
+        .expect_err("expected InvalidLease after force_release");
     assert_eq!(err, PodraError::InvalidLease { lease_id: lease.id });
 }
 
@@ -1993,13 +2019,13 @@ async fn in_process_spawn_failure_rolls_back_port_and_memory_reservation() {
 }
 
 #[tokio::test]
-async fn in_process_release_during_human_takeover_unblocks_parked_agent_with_invalid_lease() {
+async fn in_process_force_release_during_human_takeover_unblocks_parked_agent_with_invalid_lease() {
     let config = FleetConfig {
         takeover_wait_timeout: Duration::from_secs(10),
         ..Default::default()
     };
     let harness = InProcessHarness::with_config(16 * GIB, config);
-    scenario_release_during_human_takeover_unblocks_parked_agent_with_invalid_lease(
+    scenario_force_release_during_human_takeover_unblocks_parked_agent_with_invalid_lease(
         harness.control(),
     )
     .await;
@@ -2437,13 +2463,13 @@ async fn daemon_spawn_failure_rolls_back_port_and_memory_reservation() {
 }
 
 #[tokio::test]
-async fn daemon_release_during_human_takeover_unblocks_parked_agent_with_invalid_lease() {
+async fn daemon_force_release_during_human_takeover_unblocks_parked_agent_with_invalid_lease() {
     let config = FleetConfig {
         takeover_wait_timeout: Duration::from_secs(10),
         ..Default::default()
     };
     let harness = DaemonHarness::with_config(16 * GIB, config);
-    scenario_release_during_human_takeover_unblocks_parked_agent_with_invalid_lease(
+    scenario_force_release_during_human_takeover_unblocks_parked_agent_with_invalid_lease(
         harness.client(),
     )
     .await;
@@ -3221,6 +3247,10 @@ impl FleetControl for QueueObservingFleet {
 
     async fn release(&self, lease_id: &LeaseId) -> Result<(), PodraError> {
         self.inner.release(lease_id).await
+    }
+
+    async fn force_release(&self, lease_id: &LeaseId) -> Result<(), PodraError> {
+        self.inner.force_release(lease_id).await
     }
 
     async fn bind_agent(

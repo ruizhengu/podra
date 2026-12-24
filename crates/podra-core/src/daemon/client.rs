@@ -94,7 +94,18 @@ impl DaemonClient {
         RequestEnvelope::new(request, self.auth_token.clone())
     }
 
-    async fn rpc(&self, request: DaemonRequest) -> Result<DaemonResult, PodraError> {
+    async fn send_request(
+        &self,
+        request: DaemonRequest,
+        eof_message: &'static str,
+    ) -> Result<
+        (
+            DaemonResult,
+            BufReader<tokio::net::unix::OwnedReadHalf>,
+            tokio::net::unix::OwnedWriteHalf,
+        ),
+        PodraError,
+    > {
         let stream = self.connect().await?;
         let (read_half, mut write_half) = stream.into_split();
         let mut reader = BufReader::new(read_half);
@@ -104,13 +115,23 @@ impl DaemonClient {
         let response = read_frame::<_, DaemonResponse>(&mut reader)
             .await?
             .ok_or_else(|| PodraError::Transport {
-                message: "daemon closed connection before sending a response".to_owned(),
+                message: eof_message.to_owned(),
             })?;
 
         match response {
-            DaemonResponse::Ok { payload } => Ok(payload),
+            DaemonResponse::Ok { payload } => Ok((payload, reader, write_half)),
             DaemonResponse::Err { error } => Err(error),
         }
+    }
+
+    async fn rpc(&self, request: DaemonRequest) -> Result<DaemonResult, PodraError> {
+        let (payload, _, _) = self
+            .send_request(
+                request,
+                "daemon closed connection before sending a response",
+            )
+            .await?;
+        Ok(payload)
     }
 
     async fn rpc_expect<T>(
@@ -161,6 +182,16 @@ impl FleetControl for DaemonClient {
         self.rpc_unit(
             "release",
             DaemonRequest::Release {
+                lease_id: lease_id.clone(),
+            },
+        )
+        .await
+    }
+
+    async fn force_release(&self, lease_id: &LeaseId) -> Result<(), PodraError> {
+        self.rpc_unit(
+            "force_release",
+            DaemonRequest::ForceRelease {
                 lease_id: lease_id.clone(),
             },
         )
@@ -250,31 +281,20 @@ impl FleetControl for DaemonClient {
     }
 
     async fn subscribe(&self) -> Result<broadcast::Receiver<FleetEvent>, PodraError> {
-        let stream = self.connect().await?;
-        let (read_half, mut write_half) = stream.into_split();
-        let mut reader = BufReader::new(read_half);
+        let (payload, mut reader, write_half) = self
+            .send_request(
+                DaemonRequest::Subscribe,
+                "daemon closed connection before confirming subscription",
+            )
+            .await?;
 
-        write_frame(&mut write_half, &self.envelope(DaemonRequest::Subscribe)).await?;
-
-        let response = read_frame::<_, DaemonResponse>(&mut reader)
-            .await?
-            .ok_or_else(|| PodraError::Transport {
-                message: "daemon closed connection before confirming subscription".to_owned(),
-            })?;
-
-        match response {
-            DaemonResponse::Ok {
-                payload: DaemonResult::Subscribed,
-            } => {}
-            DaemonResponse::Err { error } => return Err(error),
-            DaemonResponse::Ok { payload } => {
-                return Err(PodraError::Protocol {
-                    message: format!(
-                        "unexpected response variant `{}` for subscribe",
-                        payload.variant_name()
-                    ),
-                });
-            }
+        if !matches!(payload, DaemonResult::Subscribed) {
+            return Err(PodraError::Protocol {
+                message: format!(
+                    "unexpected response variant `{}` for subscribe",
+                    payload.variant_name()
+                ),
+            });
         }
 
         let (tx, rx) = broadcast::channel(self.event_channel_capacity);
