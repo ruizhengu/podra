@@ -4,7 +4,8 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -12,17 +13,226 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinSet;
 
+use crate::daemon::auth::{DaemonAuth, LeaseOwnership, Principal};
 use crate::daemon::protocol::{
-    DaemonRequest, DaemonResponse, DaemonResult, EventStreamFrame, encode_frame, read_frame,
-    write_encoded_frame, write_frame,
+    DaemonRequest, DaemonResponse, DaemonResult, EventStreamFrame, RequestEnvelope, encode_frame,
+    read_frame, write_encoded_frame, write_frame,
 };
+use crate::daemon::trust::{
+    current_euid, require_owner, validate_socket_parent_dir, verify_peer_credentials,
+};
+use crate::daemon::{SOCKET_DIR_MODE, SOCKET_FILE_MODE};
 use crate::error::PodraError;
 use crate::fleet::FleetControl;
+use crate::types::{DeviceId, LeaseId};
 
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
-const SOCKET_DIR_MODE: u32 = 0o700;
-const SOCKET_FILE_MODE: u32 = 0o600;
+/// Attempts made inline, while the failed connection is still being handled.
+const COMPENSATION_IMMEDIATE_ATTEMPTS: usize = 3;
+const COMPENSATION_BACKOFF: Duration = Duration::from_millis(15);
+/// Background attempts are spaced by this interval and bounded by
+/// `COMPENSATION_MAX_BACKGROUND_ATTEMPTS`, so a follow-up that keeps failing is not retried forever.
+const COMPENSATION_RETRY_INTERVAL: Duration = Duration::from_millis(100);
+const COMPENSATION_MAX_BACKGROUND_ATTEMPTS: u32 = 5;
+
+/// Follow-up that undoes a committed state change whose response never reached the client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PendingCompensation {
+    ReleaseLease(LeaseId),
+    ResumeTakeover(DeviceId),
+}
+
+#[derive(Debug, Clone)]
+struct QueuedCompensation {
+    action: PendingCompensation,
+    background_attempts: u32,
+}
+
+struct ServerContext {
+    fleet: Arc<dyn FleetControl>,
+    auth: Option<Arc<DaemonAuth>>,
+    lease_owners: LeaseOwnership,
+    /// Follow-ups waiting for a background retry. An entry stays here until it is resolved, so a
+    /// retry that is abandoned part-way loses nothing.
+    pending_compensations: StdMutex<Vec<QueuedCompensation>>,
+    /// Set while a background retry is running, so follow-ups are never retried concurrently.
+    compensation_retry_running: AtomicBool,
+}
+
+/// Releases `ServerContext::compensation_retry_running` when dropped, including when the retry
+/// that created it is abandoned.
+struct CompensationRetryRunning<'a>(&'a ServerContext);
+
+impl Drop for CompensationRetryRunning<'_> {
+    fn drop(&mut self) {
+        self.0
+            .compensation_retry_running
+            .store(false, Ordering::Release);
+    }
+}
+
+impl ServerContext {
+    fn lock_pending_compensations(&self) -> std::sync::MutexGuard<'_, Vec<QueuedCompensation>> {
+        self.pending_compensations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn queue_compensation(&self, action: PendingCompensation) {
+        self.lock_pending_compensations().push(QueuedCompensation {
+            action,
+            background_attempts: 0,
+        });
+    }
+
+    fn pending_compensations(&self) -> Vec<QueuedCompensation> {
+        self.lock_pending_compensations().clone()
+    }
+
+    fn has_pending_compensations(&self) -> bool {
+        !self.lock_pending_compensations().is_empty()
+    }
+
+    fn remove_compensation(&self, action: &PendingCompensation) {
+        self.lock_pending_compensations()
+            .retain(|queued| queued.action != *action);
+    }
+
+    /// Gives every queued follow-up one more attempt, unless a flush is already running.
+    ///
+    /// A flush works through a snapshot of the queue and removes a follow-up only once it is
+    /// resolved, so being dropped part-way (as at shutdown) leaves every unresolved follow-up
+    /// queued for a later flush.
+    async fn flush_pending_compensations(&self) {
+        if self.compensation_retry_running.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let _running = CompensationRetryRunning(self);
+
+        for item in self.pending_compensations() {
+            // The budget is checked before the attempt, so a budget of zero means no background attempt.
+            if item.background_attempts >= COMPENSATION_MAX_BACKGROUND_ATTEMPTS {
+                self.give_up(&item.action, item.background_attempts);
+                continue;
+            }
+            let attempts = item.background_attempts + 1;
+            if self.try_compensate_once(&item.action).await {
+                self.remove_compensation(&item.action);
+            } else if attempts < COMPENSATION_MAX_BACKGROUND_ATTEMPTS {
+                self.record_background_attempt(&item.action, attempts);
+            } else {
+                self.give_up(&item.action, attempts);
+            }
+        }
+    }
+
+    fn record_background_attempt(&self, action: &PendingCompensation, attempts: u32) {
+        if let Some(queued) = self
+            .lock_pending_compensations()
+            .iter_mut()
+            .find(|queued| queued.action == *action)
+        {
+            queued.background_attempts = attempts;
+        }
+    }
+
+    /// Stops retrying `action` and records what that leaves behind.
+    fn give_up(&self, action: &PendingCompensation, attempts: u32) {
+        self.remove_compensation(action);
+        let consequence = match action {
+            PendingCompensation::ReleaseLease(_) => {
+                "the lease stays held until `reap_expired_leases` reclaims it"
+            }
+            PendingCompensation::ResumeTakeover(_) => {
+                "the device stays paused until a human calls `resume_agent`"
+            }
+        };
+        tracing::error!(
+            ?action,
+            attempts,
+            consequence,
+            "compensation did not succeed within its retry budget and will not be retried again"
+        );
+    }
+
+    /// Attempts a single compensation step. Returns `true` when resolved (or already absent).
+    async fn try_compensate_once(&self, action: &PendingCompensation) -> bool {
+        match action {
+            PendingCompensation::ReleaseLease(lease_id) => {
+                match self.fleet.release(lease_id).await {
+                    Ok(())
+                    | Err(PodraError::InvalidLease { .. } | PodraError::DeviceNotFound { .. }) => {
+                        self.lease_owners.remove(lease_id);
+                        true
+                    }
+                    Err(err) => {
+                        tracing::warn!(%lease_id, error = %err, "compensating lease release failed");
+                        false
+                    }
+                }
+            }
+            PendingCompensation::ResumeTakeover(device_id) => {
+                match self.fleet.resume_agent(device_id).await {
+                    Ok(())
+                    | Err(
+                        PodraError::NotInHumanTakeover { .. } | PodraError::DeviceNotFound { .. },
+                    ) => true,
+                    Err(err) => {
+                        tracing::warn!(%device_id, error = %err, "compensating takeover resume failed");
+                        false
+                    }
+                }
+            }
+        }
+    }
+
+    /// Authenticates the request when the server requires tokens and checks that the caller's
+    /// role may issue it. `Ok(None)` means the server accepts every caller of its own user.
+    fn admit(&self, envelope: &RequestEnvelope) -> Result<Option<Principal>, PodraError> {
+        let Some(auth) = self.auth.as_ref() else {
+            return Ok(None);
+        };
+        let principal = auth.authenticate(envelope.auth_token.as_ref())?;
+        self.lease_owners.authorize(principal, &envelope.request)?;
+        Ok(Some(principal))
+    }
+
+    /// Undoes a state change that was committed but whose response could not be delivered, so the
+    /// caller is never left without the receipt it would need to undo it itself. A transient
+    /// teardown failure is retried inline; anything still unresolved is queued for a bounded
+    /// number of background retries.
+    async fn compensate_response(&self, response: &DaemonResponse, reason: &str) {
+        let action = match response {
+            DaemonResponse::Ok {
+                payload: DaemonResult::Lease(lease),
+            } => PendingCompensation::ReleaseLease(lease.id.clone()),
+            // Nobody received the takeover ticket, so no operator can be holding the device.
+            DaemonResponse::Ok {
+                payload: DaemonResult::Takeover(ticket),
+            } => PendingCompensation::ResumeTakeover(ticket.device_id.clone()),
+            _ => return,
+        };
+
+        for attempt in 0..COMPENSATION_IMMEDIATE_ATTEMPTS {
+            if attempt > 0 {
+                let delay =
+                    COMPENSATION_BACKOFF.saturating_mul(u32::try_from(attempt).unwrap_or(1));
+                tokio::time::sleep(delay).await;
+            }
+            if self.try_compensate_once(&action).await {
+                return;
+            }
+        }
+
+        tracing::warn!(
+            ?action,
+            reason,
+            "immediate compensation exhausted retries; queueing background retry"
+        );
+        self.queue_compensation(action);
+    }
+}
 
 /// Handle to a running [`DaemonServer`] background task.
 pub struct DaemonHandle {
@@ -48,23 +258,31 @@ impl DaemonHandle {
 
 /// Unix-domain-socket server exposing [`FleetControl`] to local CLI, MCP, and GUI clients.
 ///
-/// Trust boundary: `DaemonServer` enforces same-UID local admission by restricting newly created
-/// parent directories (`0o700`), setting owner-only socket permissions (`0o600`), serializing
-/// pathname ownership with a per-path interprocess `flock`, and verifying kernel peer credentials
-/// (`peer_cred().uid() == geteuid()`) on every accepted connection.
+/// Trust boundary: `DaemonServer` validates that the socket parent directory is owned by the
+/// daemon UID and neither group- nor world-writable (`0o700` for newly created dirs), that no
+/// directory above it can be replaced by another local user, sets owner-only socket permissions
+/// (`0o600`), serializes pathname ownership with a per-path interprocess `flock`, and verifies
+/// kernel peer credentials (`peer_cred().uid() == geteuid()`) on every accepted connection.
+///
+/// By default, all same-UID clients share single-user `Fleet` authority. Call [`Self::with_auth`]
+/// to require capability tokens and enforce `Human`, `Agent`, and `Observer` roles among same-UID
+/// processes.
 pub struct DaemonServer {
     socket_path: PathBuf,
     listener: UnixListener,
     fleet: Arc<dyn FleetControl>,
+    auth: Option<Arc<DaemonAuth>>,
     _cleanup: SocketCleanupGuard,
 }
 
 impl DaemonServer {
     /// Binds a Unix domain socket at `socket_path`, removing any stale leftover socket file first.
     ///
-    /// Returns [`PodraError::Transport`] if another live or draining daemon already owns
-    /// `socket_path` or if `socket_path` exists and is not a Unix domain socket.
+    /// Returns [`PodraError::Transport`] if the parent directory is owned by another UID or is
+    /// group/world-writable, if another live or draining daemon already owns `socket_path`, or if
+    /// `socket_path` exists and is not a Unix domain socket.
     pub fn bind(socket_path: PathBuf, fleet: Arc<dyn FleetControl>) -> Result<Self, PodraError> {
+        let expected_uid = current_euid();
         if let Some(parent) = socket_path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -79,6 +297,7 @@ impl DaemonServer {
                     ),
                 })?;
         }
+        validate_socket_parent_dir(&socket_path, expected_uid)?;
 
         // Reject existing non-socket paths before creating a sibling lockfile.
         if let Ok(metadata) = std::fs::symlink_metadata(&socket_path)
@@ -183,8 +402,16 @@ impl DaemonServer {
             socket_path,
             listener,
             fleet,
+            auth: None,
             _cleanup: cleanup,
         })
+    }
+
+    /// Enables capability-token role authorization (`Human`, `Agent`, `Observer`) on this server.
+    #[must_use]
+    pub fn with_auth(mut self, auth: DaemonAuth) -> Self {
+        self.auth = Some(Arc::new(auth));
+        self
     }
 
     #[must_use]
@@ -211,11 +438,22 @@ impl DaemonServer {
         let DaemonServer {
             listener,
             fleet,
+            auth,
             _cleanup,
             ..
         } = self;
+        let ctx = Arc::new(ServerContext {
+            fleet,
+            auth,
+            lease_owners: LeaseOwnership::default(),
+            pending_compensations: StdMutex::new(Vec::new()),
+            compensation_retry_running: AtomicBool::new(false),
+        });
         let expected_uid = current_euid();
         let mut connections: JoinSet<()> = JoinSet::new();
+        // Deadline of the next background retry. `None` fires as soon as a follow-up is queued,
+        // and each flush pushes the deadline a full interval out so retries stay spaced.
+        let mut next_compensation_retry: Option<tokio::time::Instant> = None;
 
         loop {
             while connections.try_join_next().is_some() {}
@@ -232,6 +470,17 @@ impl DaemonServer {
                     }
                 }
                 Some(_) = connections.join_next(), if !connections.is_empty() => {}
+                _ = tokio::time::sleep_until(
+                    next_compensation_retry.unwrap_or_else(tokio::time::Instant::now),
+                ), if ctx.has_pending_compensations() => {
+                    next_compensation_retry = Some(
+                        tokio::time::Instant::now() + COMPENSATION_RETRY_INTERVAL,
+                    );
+                    let ctx = Arc::clone(&ctx);
+                    connections.spawn(async move {
+                        ctx.flush_pending_compensations().await;
+                    });
+                }
                 accepted = listener.accept() => {
                     match accepted {
                         Ok((stream, _addr)) => {
@@ -239,10 +488,10 @@ impl DaemonServer {
                                 tracing::warn!(error = %err, "rejected unauthorized daemon peer connection");
                                 continue;
                             }
-                            let fleet = Arc::clone(&fleet);
+                            let ctx = Arc::clone(&ctx);
                             let conn_shutdown = shutdown.clone();
                             connections.spawn(async move {
-                                if let Err(err) = handle_connection(stream, fleet, conn_shutdown).await {
+                                if let Err(err) = handle_connection(stream, ctx, conn_shutdown).await {
                                     tracing::debug!(error = %err, "daemon client connection ended with error");
                                 }
                             });
@@ -271,6 +520,19 @@ impl DaemonServer {
         if drain_result.is_err() {
             connections.abort_all();
             while connections.join_next().await.is_some() {}
+        }
+
+        // Follow-ups still queued after draining get one last attempt before the socket goes away.
+        if ctx.has_pending_compensations() {
+            let _ = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, ctx.flush_pending_compensations())
+                .await;
+        }
+        let unresolved = ctx.pending_compensations();
+        if !unresolved.is_empty() {
+            tracing::error!(
+                unresolved = ?unresolved.iter().map(|queued| queued.action.clone()).collect::<Vec<_>>(),
+                "shutting down with follow-ups that could not be completed; they will not be retried"
+            );
         }
 
         drop(_cleanup);
@@ -359,17 +621,7 @@ fn acquire_socket_lock(socket_path: &Path) -> Result<File, PodraError> {
             ),
         });
     }
-    let expected_uid = current_euid();
-    if meta.uid() != expected_uid {
-        return Err(PodraError::Transport {
-            message: format!(
-                "daemon lockfile {} is owned by uid {} (expected {})",
-                lock_path.display(),
-                meta.uid(),
-                expected_uid
-            ),
-        });
-    }
+    require_owner("daemon lockfile", &lock_path, meta.uid(), current_euid())?;
 
     loop {
         // SAFETY: `file.as_raw_fd()` is a valid open descriptor owned by `file`.
@@ -398,27 +650,6 @@ fn acquire_socket_lock(socket_path: &Path) -> Result<File, PodraError> {
     }
 }
 
-fn current_euid() -> u32 {
-    // SAFETY: `geteuid` is thread-safe and has no preconditions.
-    unsafe { libc::geteuid() }
-}
-
-fn verify_peer_credentials(stream: &UnixStream, expected_uid: u32) -> Result<(), PodraError> {
-    let cred = stream.peer_cred().map_err(|err| PodraError::Transport {
-        message: format!("failed to inspect peer credentials: {err}"),
-    })?;
-    if cred.uid() != expected_uid {
-        return Err(PodraError::Transport {
-            message: format!(
-                "unauthorized peer uid {} (expected {})",
-                cred.uid(),
-                expected_uid
-            ),
-        });
-    }
-    Ok(())
-}
-
 async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
     if *shutdown.borrow() {
         return;
@@ -432,7 +663,7 @@ async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
 
 async fn handle_connection(
     stream: UnixStream,
-    fleet: Arc<dyn FleetControl>,
+    ctx: Arc<ServerContext>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), PodraError> {
     let (read_half, mut write_half) = stream.into_split();
@@ -441,11 +672,11 @@ async fn handle_connection(
     let read_res = tokio::select! {
         biased;
         () = wait_for_shutdown(&mut shutdown) => return Ok(()),
-        res = read_frame::<_, DaemonRequest>(&mut reader) => res,
+        res = read_frame::<_, RequestEnvelope>(&mut reader) => res,
     };
 
-    let request = match read_res {
-        Ok(Some(req)) => req,
+    let envelope = match read_res {
+        Ok(Some(env)) => env,
         Ok(None) => return Ok(()),
         Err(error @ PodraError::Protocol { .. }) => {
             let _ = write_frame(&mut write_half, &DaemonResponse::Err { error }).await;
@@ -454,8 +685,16 @@ async fn handle_connection(
         Err(err) => return Err(err),
     };
 
-    if matches!(request, DaemonRequest::Subscribe) {
-        match fleet.subscribe().await {
+    let principal = match ctx.admit(&envelope) {
+        Ok(principal) => principal,
+        Err(error) => {
+            let _ = write_frame(&mut write_half, &DaemonResponse::Err { error }).await;
+            return Ok(());
+        }
+    };
+
+    if matches!(envelope.request, DaemonRequest::Subscribe) {
+        match ctx.fleet.subscribe().await {
             Ok(mut rx) => {
                 write_frame(
                     &mut write_half,
@@ -486,7 +725,12 @@ async fn handle_connection(
                         }
                         item = rx.recv() => {
                             let frame = match item {
-                                Ok(event) => EventStreamFrame::Event { event: Box::new(event) },
+                                Ok(mut event) => {
+                                    if let Some(p) = principal {
+                                        ctx.lease_owners.redact_event(p, &mut event);
+                                    }
+                                    EventStreamFrame::Event { event: Box::new(event) }
+                                }
                                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
                                     EventStreamFrame::Lagged { skipped }
                                 }
@@ -511,7 +755,7 @@ async fn handle_connection(
     let response = tokio::select! {
         biased;
         () = wait_for_shutdown(&mut shutdown) => return Ok(()),
-        res = dispatch_request(fleet.as_ref(), request) => match res {
+        res = dispatch_request(&ctx, principal, envelope.request) => match res {
             Ok(payload) => DaemonResponse::Ok { payload },
             Err(error) => DaemonResponse::Err { error },
         },
@@ -519,53 +763,59 @@ async fn handle_connection(
     match encode_frame(&response) {
         Ok(encoded) => {
             if let Err(write_err) = write_encoded_frame(&mut write_half, &encoded).await {
-                compensate_unacknowledged_lease(fleet.as_ref(), &response, "socket write failure")
+                ctx.compensate_response(&response, "socket write failure")
                     .await;
                 return Err(write_err);
             }
             Ok(())
         }
         Err(error @ PodraError::Protocol { .. }) => {
-            compensate_unacknowledged_lease(fleet.as_ref(), &response, "frame size limit").await;
+            ctx.compensate_response(&response, "frame size limit").await;
             write_frame(&mut write_half, &DaemonResponse::Err { error }).await
         }
         Err(err) => Err(err),
     }
 }
 
-async fn compensate_unacknowledged_lease(
-    fleet: &dyn FleetControl,
-    response: &DaemonResponse,
-    reason: &str,
-) {
-    if let DaemonResponse::Ok {
-        payload: DaemonResult::Lease(lease),
-    } = response
-        && let Err(release_err) = fleet.release(&lease.id).await
-    {
-        tracing::warn!(
-            lease_id = %lease.id,
-            reason,
-            error = %release_err,
-            "failed to compensate unacknowledged lease"
-        );
-    }
-}
-
 async fn dispatch_request(
-    fleet: &dyn FleetControl,
+    ctx: &ServerContext,
+    principal: Option<Principal>,
     request: DaemonRequest,
 ) -> Result<DaemonResult, PodraError> {
+    let fleet = ctx.fleet.as_ref();
     match request {
-        DaemonRequest::ListDevices => Ok(DaemonResult::Devices(fleet.list_devices().await?)),
-        DaemonRequest::Acquire(req) => Ok(DaemonResult::Lease(fleet.acquire(req).await?)),
+        DaemonRequest::ListDevices => {
+            let mut devices = fleet.list_devices().await?;
+            ctx.lease_owners.prune_to_devices(&devices);
+            if let Some(p) = principal {
+                for dev in &mut devices {
+                    ctx.lease_owners.redact_state(p, &mut dev.state);
+                }
+            }
+            Ok(DaemonResult::Devices(devices))
+        }
+        DaemonRequest::Acquire(req) => {
+            let lease = fleet.acquire(req).await?;
+            if let Some(p) = principal {
+                ctx.lease_owners.record(lease.id.clone(), p.id);
+            }
+            Ok(DaemonResult::Lease(lease))
+        }
         DaemonRequest::Release { lease_id } => {
-            fleet.release(&lease_id).await?;
+            let res = fleet.release(&lease_id).await;
+            if res.is_ok() || matches!(res, Err(PodraError::InvalidLease { .. })) {
+                ctx.lease_owners.remove(&lease_id);
+            }
+            res?;
             Ok(DaemonResult::Unit)
         }
-        DaemonRequest::BindAgent { agent, device_id } => Ok(DaemonResult::Lease(
-            fleet.bind_agent(agent, &device_id).await?,
-        )),
+        DaemonRequest::BindAgent { agent, device_id } => {
+            let lease = fleet.bind_agent(agent, &device_id).await?;
+            if let Some(p) = principal {
+                ctx.lease_owners.record(lease.id.clone(), p.id);
+            }
+            Ok(DaemonResult::Lease(lease))
+        }
         DaemonRequest::PauseForHuman { device_id } => Ok(DaemonResult::Takeover(
             fleet.pause_for_human(&device_id).await?,
         )),
@@ -585,26 +835,36 @@ async fn dispatch_request(
 
 #[cfg(test)]
 mod tests {
+    use std::future::Future;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener as StdUnixListener;
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use async_trait::async_trait;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::Notify;
 
     use super::*;
     use crate::config::FleetConfig;
     use crate::daemon::DaemonClient;
+    use crate::daemon::auth::{AuthToken, ClientRole};
     use crate::daemon::protocol::MAX_FRAME_BYTES;
     use crate::fleet::Fleet;
     use crate::testing::{FakeDeviceBackend, FakeMemoryProbe};
     use crate::types::{
         AcquireRequest, AgentIdentity, DeviceId, DeviceKind, DeviceOp, DeviceOpResult,
-        DeviceSnapshot, FleetEvent, FleetEventKind, Lease, LeaseId, SnapshotInfo, SnapshotOp,
-        TakeoverTicket, Target,
+        DeviceSnapshot, DeviceSpec, DeviceState, FleetEvent, FleetEventKind, Lease, LeaseId,
+        SnapshotInfo, SnapshotOp, TakeoverTicket, Target, now_epoch_ms,
     };
 
     const GIB: u64 = 1024 * 1024 * 1024;
+    /// The retry policy `docs/ARCHITECTURE.md` promises for an undeliverable response: three
+    /// attempts while the connection is still open, then up to five in the background. Written as
+    /// plain numbers on purpose, so that changing the policy is a deliberate edit here too.
+    const INLINE_ATTEMPTS: usize = 3;
+    const BACKGROUND_ATTEMPTS: usize = 5;
+    const RETRY_INTERVAL: Duration = Duration::from_millis(100);
 
     fn spawn_test_daemon(config: FleetConfig) -> (tempfile::TempDir, PathBuf, DaemonHandle) {
         let temp_dir = tempfile::tempdir().expect("failed to create tempdir");
@@ -1089,6 +1349,8 @@ mod tests {
         let temp_dir = tempfile::tempdir().expect("tempdir");
         let socket_path = temp_dir.path().join("mock-lag.sock");
         let listener = UnixListener::bind(&socket_path).expect("bind mock");
+        std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod 600 mock-lag");
 
         let server_task = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.expect("accept");
@@ -1124,6 +1386,8 @@ mod tests {
         let temp_dir = tempfile::tempdir().expect("tempdir");
         let socket_path = temp_dir.path().join("mock-partial.sock");
         let listener = UnixListener::bind(&socket_path).expect("bind mock");
+        std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod 600 mock-lag");
 
         let server_task = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.expect("accept");
@@ -1158,5 +1422,698 @@ mod tests {
             .await
             .expect("client must close socket even mid-partial-frame when all receivers drop")
             .expect("server task panicked");
+    }
+
+    fn new_test_fleet(backend: Arc<FakeDeviceBackend>) -> Arc<Fleet<FakeDeviceBackend>> {
+        Arc::new(Fleet::with_memory_probe(
+            backend,
+            FleetConfig::default(),
+            Arc::new(FakeMemoryProbe::new(16 * GIB)),
+        ))
+    }
+
+    /// Binds a raw listener that stands in for a socket sitting at the daemon's pathname, so
+    /// tests can check what `DaemonClient` does before it sends anything.
+    fn bind_mock_listener(path: &Path, mode: u32) -> UnixListener {
+        let listener = UnixListener::bind(path).expect("bind mock listener");
+        std::fs::set_permissions(path, Permissions::from_mode(mode)).expect("chmod mock listener");
+        listener
+    }
+
+    /// A new private directory under `/tmp` when `/tmp` is the root-owned sticky directory that
+    /// shared systems provide, else `None` so that a test can skip that case.
+    fn private_dir_under_sticky_tmp() -> Option<tempfile::TempDir> {
+        let meta = std::fs::metadata("/tmp").ok()?;
+        let shared_but_protected = meta.uid() == 0 && meta.permissions().mode() & 0o1002 == 0o1002;
+        shared_but_protected.then(|| {
+            tempfile::Builder::new()
+                .prefix("podra-")
+                .tempdir_in("/tmp")
+                .expect("tempdir in /tmp")
+        })
+    }
+
+    /// Polls `condition` until it holds, failing with `what` after a few seconds.
+    async fn wait_until<F, Fut>(what: &str, mut condition: F)
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = bool>,
+    {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !condition().await {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for {what}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Commits an ephemeral lease on the server whose response can never be delivered: the client
+    /// disconnects while the clone is still spawning, before the lease even exists.
+    async fn commit_undeliverable_lease(
+        backend: &FakeDeviceBackend,
+        socket_path: &Path,
+        ttl_ms: Option<u64>,
+    ) {
+        let spawn_gate = backend.arm_spawn_gate();
+        let mut stream = UnixStream::connect(socket_path).await.expect("connect");
+        write_frame(
+            &mut stream,
+            &DaemonRequest::Acquire(AcquireRequest {
+                agent: AgentIdentity::new("ephemeral"),
+                spec: DeviceSpec::default(),
+                ephemeral: true,
+                ttl_ms,
+            }),
+        )
+        .await
+        .expect("write acquire");
+        tokio::time::timeout(Duration::from_secs(2), spawn_gate.wait_entered())
+            .await
+            .expect("acquire did not reach the backend");
+        drop(stream);
+        spawn_gate.release();
+    }
+
+    fn terminate_failure() -> PodraError {
+        PodraError::Backend {
+            message: "emulator process did not exit".to_owned(),
+        }
+    }
+
+    async fn fleet_is_empty(fleet: &Fleet<FakeDeviceBackend>) -> bool {
+        fleet
+            .list_devices()
+            .await
+            .map(|devices| devices.is_empty())
+            .unwrap_or(false)
+    }
+
+    #[tokio::test]
+    async fn daemon_bind_refuses_socket_paths_other_users_could_replace() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let fleet = || new_test_fleet(Arc::new(FakeDeviceBackend::new()));
+
+        // A parent writable by another user lets them unlink the daemon's socket and bind their own.
+        for mode in [0o770, 0o707, 0o777] {
+            let dir = temp_dir.path().join(format!("shared-{mode:o}"));
+            std::fs::create_dir(&dir).expect("mkdir");
+            std::fs::set_permissions(&dir, Permissions::from_mode(mode)).expect("chmod");
+            let sock = dir.join("daemon.sock");
+            let err = DaemonServer::bind(sock.clone(), fleet())
+                .err()
+                .unwrap_or_else(|| panic!("bind must refuse a parent dir with mode {mode:o}"));
+            assert!(
+                matches!(err, PodraError::Transport { .. }),
+                "{mode:o}: {err:?}"
+            );
+            assert!(
+                !sock.exists() && !lock_file_path(&sock).exists(),
+                "a refused bind must not leave a socket or lockfile behind"
+            );
+        }
+
+        // A private directory created *inside* a shared one is still replaceable: whoever writes
+        // to the shared parent can rename the new directory out of the way.
+        let shared_parent = temp_dir.path().join("shared-parent");
+        std::fs::create_dir(&shared_parent).expect("mkdir");
+        std::fs::set_permissions(&shared_parent, Permissions::from_mode(0o777)).expect("chmod");
+        let nested = shared_parent.join("podra");
+        let err = DaemonServer::bind(nested.join("daemon.sock"), fleet())
+            .err()
+            .expect("bind must refuse a private dir nested under a shared one");
+        assert!(matches!(err, PodraError::Transport { .. }), "{err:?}");
+
+        // A directory that merely exists keeps working (for example a `~/.podra` created by
+        // another tool with the default umask).
+        let existing = temp_dir.path().join("existing");
+        std::fs::create_dir(&existing).expect("mkdir");
+        std::fs::set_permissions(&existing, Permissions::from_mode(0o755)).expect("chmod");
+        drop(
+            DaemonServer::bind(existing.join("daemon.sock"), fleet())
+                .expect("bind into an existing private directory"),
+        );
+
+        // A root-owned sticky directory such as `/tmp` is shared but protected: other users
+        // cannot rename or remove entries they do not own.
+        if let Some(sticky_dir) = private_dir_under_sticky_tmp() {
+            drop(
+                DaemonServer::bind(sticky_dir.path().join("daemon.sock"), fleet())
+                    .expect("bind under a root-owned sticky directory"),
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn daemon_client_refuses_socket_paths_it_cannot_attribute_to_the_daemon() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+
+        // A daemon-looking socket that the client must never reach through an indirection.
+        let genuine = temp_dir.path().join("genuine.sock");
+        let genuine_listener = bind_mock_listener(&genuine, 0o600);
+        let via_symlink = temp_dir.path().join("symlink.sock");
+        std::os::unix::fs::symlink("genuine.sock", &via_symlink).expect("create symlink");
+
+        // Owner-only permissions, so that the permission check cannot be what refuses it. The
+        // OS would also refuse to connect to a regular file, with the same error, so this case
+        // pins the outcome rather than which check produces it.
+        let regular_file = temp_dir.path().join("regular.sock");
+        std::fs::write(&regular_file, b"not a socket").expect("write file");
+        std::fs::set_permissions(&regular_file, Permissions::from_mode(0o600)).expect("chmod");
+
+        let group_readable = temp_dir.path().join("group-readable.sock");
+        let group_readable_listener = bind_mock_listener(&group_readable, 0o640);
+
+        let shared = temp_dir.path().join("shared");
+        std::fs::create_dir(&shared).expect("mkdir");
+        std::fs::set_permissions(&shared, Permissions::from_mode(0o777)).expect("chmod");
+        let in_shared_dir = shared.join("daemon.sock");
+        let shared_dir_listener = bind_mock_listener(&in_shared_dir, 0o600);
+
+        // Private, but nested in a shared directory that anyone can rename out of the way.
+        let nested = shared.join("podra");
+        std::fs::create_dir(&nested).expect("mkdir");
+        let in_nested_dir = nested.join("daemon.sock");
+        let nested_dir_listener = bind_mock_listener(&in_nested_dir, 0o600);
+
+        // A client that skipped one of these checks would reach the mock listener behind it and
+        // then wait indefinitely for a reply, so every refusal is bounded in time.
+        for path in [
+            &via_symlink,
+            &regular_file,
+            &group_readable,
+            &in_shared_dir,
+            &in_nested_dir,
+        ] {
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(2),
+                DaemonClient::new(path.clone()).list_devices(),
+            )
+            .await;
+            let err = match outcome {
+                Err(_elapsed) => panic!(
+                    "client did not refuse {} promptly: it connected to it instead",
+                    path.display()
+                ),
+                Ok(Ok(devices)) => panic!(
+                    "client must refuse {}, got a successful reply: {devices:?}",
+                    path.display()
+                ),
+                Ok(Err(err)) => err,
+            };
+            assert!(
+                matches!(err, PodraError::Transport { .. }),
+                "{}: {err:?}",
+                path.display()
+            );
+        }
+        // Every refusal happens before connecting, so no listener ever saw a request.
+        for listener in [
+            genuine_listener,
+            group_readable_listener,
+            shared_dir_listener,
+            nested_dir_listener,
+        ] {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                    .await
+                    .is_err(),
+                "client must not connect before it has validated the socket path"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn daemon_client_connects_to_its_own_daemon_under_a_root_owned_sticky_directory() {
+        // `/tmp` is writable by everyone, which the client refuses for every other ancestor: the
+        // sticky bit makes it the exception, because other users cannot replace entries in it.
+        let Some(sticky_dir) = private_dir_under_sticky_tmp() else {
+            return;
+        };
+        let socket_path = sticky_dir.path().join("daemon.sock");
+        let fleet = new_test_fleet(Arc::new(FakeDeviceBackend::new()));
+        let server = DaemonServer::bind(socket_path.clone(), fleet)
+            .expect("bind under a root-owned sticky directory")
+            .spawn();
+
+        let devices = tokio::time::timeout(
+            Duration::from_secs(2),
+            DaemonClient::new(socket_path).list_devices(),
+        )
+        .await
+        .expect("the client did not connect to its own daemon under a sticky directory")
+        .expect("list_devices under a sticky directory");
+        assert!(devices.is_empty());
+        server.shutdown().await.expect("daemon shutdown failed");
+    }
+
+    #[tokio::test]
+    async fn daemon_enforces_roles_and_lease_ownership_when_auth_is_configured() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let socket_path = temp_dir.path().join("auth.sock");
+        let backend = Arc::new(FakeDeviceBackend::new());
+        let usb_id = DeviceId::new("pixel-8");
+        backend.add_usb_device(usb_id.clone(), "Pixel 8", "SERIAL-8", Some(35));
+        let fleet = new_test_fleet(Arc::clone(&backend));
+
+        let mut auth = DaemonAuth::new();
+        let human_token = auth.issue_token(ClientRole::Human);
+        let agent_a_token = auth.issue_token(ClientRole::Agent);
+        let agent_b_token = auth.issue_token(ClientRole::Agent);
+        let observer_token = auth.issue_token(ClientRole::Observer);
+        // A token names exactly one principal: registering it again is refused instead of
+        // silently moving every client that presents it to the other role.
+        assert!(matches!(
+            auth.clone()
+                .with_token(ClientRole::Agent, human_token.clone()),
+            Err(PodraError::InvalidInput { .. })
+        ));
+        assert!(matches!(
+            auth.clone().with_token(ClientRole::Observer, "   "),
+            Err(PodraError::InvalidInput { .. })
+        ));
+        let minted = [
+            human_token.expose(),
+            agent_a_token.expose(),
+            agent_b_token.expose(),
+            observer_token.expose(),
+        ];
+        let distinct: std::collections::HashSet<&str> = minted.iter().copied().collect();
+        assert_eq!(
+            distinct.len(),
+            minted.len(),
+            "every minted token must be distinct"
+        );
+        let debug = format!("{auth:?}");
+        assert!(
+            minted.iter().all(|token| !debug.contains(token)),
+            "Debug output must not leak capability tokens: {debug}"
+        );
+
+        let handle = DaemonServer::bind(
+            socket_path.clone(),
+            Arc::clone(&fleet) as Arc<dyn FleetControl>,
+        )
+        .expect("bind failed")
+        .with_auth(auth)
+        .spawn();
+
+        let client_for = |token: Option<&AuthToken>| {
+            let client = DaemonClient::new(socket_path.clone());
+            match token {
+                Some(token) => client.with_auth_token(token.clone()),
+                None => client,
+            }
+        };
+        let unauthenticated = client_for(None);
+        let wrong_token = client_for(Some(&AuthToken::new("not-a-registered-token")));
+        let human = client_for(Some(&human_token));
+        let agent_a = client_for(Some(&agent_a_token));
+        let agent_b = client_for(Some(&agent_b_token));
+        let observer = client_for(Some(&observer_token));
+        assert!(
+            !format!("{agent_a:?}").contains(agent_a_token.expose()),
+            "Debug output of a client must not leak its capability token"
+        );
+
+        for client in [&unauthenticated, &wrong_token] {
+            assert!(matches!(
+                client.list_devices().await,
+                Err(PodraError::Unauthorized { .. })
+            ));
+        }
+
+        let lease_a = agent_a
+            .acquire(AcquireRequest::ephemeral(AgentIdentity::new("agent-a")))
+            .await
+            .expect("agent_a acquire");
+        let device_a = lease_a.device_id.clone();
+
+        let shows_lease =
+            |device: &DeviceSnapshot, lease_id: &LeaseId| device.state.lease_id() == Some(lease_id);
+        let has_redacted_lease = |device: &DeviceSnapshot| {
+            device
+                .state
+                .lease_id()
+                .is_some_and(|lease_id| lease_id.as_str() == "<redacted>")
+        };
+
+        // Another agent can see that the device is taken but cannot act on it: not through its
+        // lease ID, not by releasing it, and not through the human-only controls.
+        let seen_by_b = agent_b.list_devices().await.expect("agent_b list_devices");
+        assert!(seen_by_b.iter().any(has_redacted_lease));
+        let denied = [
+            agent_b
+                .exec(Target::Lease(lease_a.id.clone()), DeviceOp::Screenshot)
+                .await
+                .map(|_| ()),
+            agent_b
+                .snapshot(Target::Lease(lease_a.id.clone()), SnapshotOp::List)
+                .await
+                .map(|_| ()),
+            agent_b.release(&lease_a.id).await,
+            agent_b.pause_for_human(&device_a).await.map(|_| ()),
+            agent_b.resume_agent(&device_a).await,
+            agent_a
+                .exec(Target::Human(device_a.clone()), DeviceOp::UiTree)
+                .await
+                .map(|_| ()),
+        ];
+        assert!(
+            denied
+                .iter()
+                .all(|result| matches!(result, Err(PodraError::Forbidden { .. }))),
+            "agent requests outside their own lease must be forbidden: {denied:?}"
+        );
+        agent_a
+            .exec(Target::Lease(lease_a.id.clone()), DeviceOp::Screenshot)
+            .await
+            .expect("agent_a must still be able to use the lease agent_b tried to release");
+
+        // An agent may claim a free device for itself, and that lease belongs to it alone.
+        let lease_b = agent_b
+            .bind_agent(AgentIdentity::new("agent-b"), &usb_id)
+            .await
+            .expect("agent_b bind_agent");
+        assert!(matches!(
+            agent_a
+                .exec(Target::Lease(lease_b.id.clone()), DeviceOp::UiTree)
+                .await,
+            Err(PodraError::Forbidden { .. })
+        ));
+        agent_b
+            .exec(Target::Lease(lease_b.id.clone()), DeviceOp::UiTree)
+            .await
+            .expect("agent_b exec on its own lease");
+
+        // Observers are read-only and never learn a lease ID.
+        let mut observer_events = observer.subscribe().await.expect("observer subscribe");
+        let seen_by_observer = observer
+            .list_devices()
+            .await
+            .expect("observer list_devices");
+        assert!(
+            seen_by_observer.iter().all(
+                |device| !shows_lease(device, &lease_a.id) && !shows_lease(device, &lease_b.id)
+            ),
+            "observer must not see a real lease ID: {seen_by_observer:?}"
+        );
+        assert!(seen_by_observer.iter().any(has_redacted_lease));
+        assert!(matches!(
+            observer
+                .acquire(AcquireRequest::ephemeral(AgentIdentity::new("observer")))
+                .await,
+            Err(PodraError::Forbidden { .. })
+        ));
+        agent_b
+            .exec(Target::Lease(lease_b.id.clone()), DeviceOp::UiTree)
+            .await
+            .expect("agent_b exec for the observer's benefit");
+        let event = tokio::time::timeout(Duration::from_secs(2), observer_events.recv())
+            .await
+            .expect("observer event timeout")
+            .expect("observer event recv");
+        assert!(
+            matches!(
+                &event.kind,
+                FleetEventKind::AgentActionStarted { lease_id, .. }
+                    | FleetEventKind::AgentActionFinished { lease_id, .. }
+                    if lease_id.as_str() == "<redacted>"
+            ),
+            "observer events must redact lease IDs: {:?}",
+            event.kind
+        );
+
+        // The human role sees the real lease IDs and holds the takeover controls.
+        let seen_by_human = human.list_devices().await.expect("human list_devices");
+        assert!(
+            seen_by_human
+                .iter()
+                .any(|device| shows_lease(device, &lease_a.id))
+        );
+        human
+            .pause_for_human(&device_a)
+            .await
+            .expect("human pause_for_human");
+        human
+            .resume_agent(&device_a)
+            .await
+            .expect("human resume_agent");
+        agent_a
+            .release(&lease_a.id)
+            .await
+            .expect("agent_a release of its own lease");
+
+        handle.shutdown().await.expect("shutdown failed");
+    }
+
+    /// A real `Fleet` that holds the result of the next `pause_for_human` until the test releases
+    /// it, so a test can disconnect the client after the takeover is committed but before its
+    /// ticket has been written to the socket.
+    struct HeldTakeoverFleet {
+        inner: Arc<Fleet<FakeDeviceBackend>>,
+        hold_next_takeover: AtomicBool,
+        takeover_committed: Notify,
+        return_ticket: Notify,
+    }
+
+    #[async_trait]
+    impl FleetControl for HeldTakeoverFleet {
+        async fn list_devices(&self) -> Result<Vec<DeviceSnapshot>, PodraError> {
+            self.inner.list_devices().await
+        }
+
+        async fn acquire(&self, req: AcquireRequest) -> Result<Lease, PodraError> {
+            self.inner.acquire(req).await
+        }
+
+        async fn release(&self, lease_id: &LeaseId) -> Result<(), PodraError> {
+            self.inner.release(lease_id).await
+        }
+
+        async fn bind_agent(
+            &self,
+            agent: AgentIdentity,
+            device_id: &DeviceId,
+        ) -> Result<Lease, PodraError> {
+            self.inner.bind_agent(agent, device_id).await
+        }
+
+        async fn pause_for_human(
+            &self,
+            device_id: &DeviceId,
+        ) -> Result<TakeoverTicket, PodraError> {
+            let ticket = self.inner.pause_for_human(device_id).await?;
+            if self.hold_next_takeover.swap(false, Ordering::SeqCst) {
+                self.takeover_committed.notify_one();
+                self.return_ticket.notified().await;
+            }
+            Ok(ticket)
+        }
+
+        async fn resume_agent(&self, device_id: &DeviceId) -> Result<(), PodraError> {
+            self.inner.resume_agent(device_id).await
+        }
+
+        async fn snapshot(
+            &self,
+            target: Target,
+            op: SnapshotOp,
+        ) -> Result<SnapshotInfo, PodraError> {
+            self.inner.snapshot(target, op).await
+        }
+
+        async fn exec(&self, target: Target, op: DeviceOp) -> Result<DeviceOpResult, PodraError> {
+            self.inner.exec(target, op).await
+        }
+
+        async fn subscribe(&self) -> Result<broadcast::Receiver<FleetEvent>, PodraError> {
+            self.inner.subscribe().await
+        }
+    }
+
+    #[tokio::test]
+    async fn daemon_compensates_takeover_when_client_disconnects_before_ticket_delivery() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let sock = temp_dir.path().join("pause-drop.sock");
+        let inner = new_test_fleet(Arc::new(FakeDeviceBackend::new()));
+        let lease = inner
+            .acquire(AcquireRequest::ephemeral(AgentIdentity::new("claude")))
+            .await
+            .expect("acquire");
+        let held = Arc::new(HeldTakeoverFleet {
+            inner: Arc::clone(&inner),
+            hold_next_takeover: AtomicBool::new(true),
+            takeover_committed: Notify::new(),
+            return_ticket: Notify::new(),
+        });
+        let handle = DaemonServer::bind(sock.clone(), held.clone() as Arc<dyn FleetControl>)
+            .expect("bind")
+            .spawn();
+
+        let mut stream = UnixStream::connect(&sock).await.expect("connect");
+        write_frame(
+            &mut stream,
+            &DaemonRequest::PauseForHuman {
+                device_id: lease.device_id.clone(),
+            },
+        )
+        .await
+        .expect("write pause request");
+
+        // Only once the server has committed the takeover does the client go away, so nothing
+        // depends on a request being delivered to a socket that is already closed.
+        tokio::time::timeout(Duration::from_secs(2), held.takeover_committed.notified())
+            .await
+            .expect("server never committed the takeover");
+        drop(stream);
+        held.return_ticket.notify_one();
+
+        wait_until("the takeover without a ticket is released", || async {
+            inner.list_devices().await.is_ok_and(|devices| {
+                matches!(
+                    devices.as_slice(),
+                    [DeviceSnapshot {
+                        state: DeviceState::AgentBound { .. },
+                        ..
+                    }]
+                )
+            })
+        })
+        .await;
+
+        // The device is usable again: the same pause can be retried and now returns its ticket.
+        let ticket = DaemonClient::new(sock)
+            .pause_for_human(&lease.device_id)
+            .await
+            .expect("retrying pause_for_human must succeed after compensation");
+        assert_eq!(ticket.device_id, lease.device_id);
+
+        handle.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn daemon_retries_a_compensating_release_that_hits_a_transient_terminate_failure() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let socket_path = temp_dir.path().join("compensate-transient.sock");
+        let backend = Arc::new(FakeDeviceBackend::new());
+        let fleet = new_test_fleet(Arc::clone(&backend));
+        let handle = DaemonServer::bind(
+            socket_path.clone(),
+            Arc::clone(&fleet) as Arc<dyn FleetControl>,
+        )
+        .expect("bind")
+        .spawn();
+
+        // Tearing the undelivered clone down fails once; the very next attempt succeeds.
+        backend.fail_next_terminate(terminate_failure());
+        commit_undeliverable_lease(&backend, &socket_path, None).await;
+
+        wait_until("the undelivered lease is released by a retry", || async {
+            !backend.terminated_devices().is_empty() && fleet_is_empty(&fleet).await
+        })
+        .await;
+        assert_eq!(
+            backend.terminate_attempts(),
+            2,
+            "one failed terminate, then one successful retry"
+        );
+        assert_eq!(backend.terminated_devices().len(), 1);
+
+        handle.shutdown().await.expect("shutdown failed");
+    }
+
+    #[tokio::test]
+    async fn daemon_keeps_retrying_a_failed_compensation_in_the_background() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let socket_path = temp_dir.path().join("compensate-background.sock");
+        let backend = Arc::new(FakeDeviceBackend::new());
+        let fleet = new_test_fleet(Arc::clone(&backend));
+        let handle = DaemonServer::bind(
+            socket_path.clone(),
+            Arc::clone(&fleet) as Arc<dyn FleetControl>,
+        )
+        .expect("bind")
+        .spawn();
+
+        // Every inline attempt fails, and so does the first background one.
+        backend.fail_next_terminates(INLINE_ATTEMPTS + 1, terminate_failure());
+        commit_undeliverable_lease(&backend, &socket_path, None).await;
+
+        wait_until(
+            "a background retry releases the undelivered lease",
+            || async { !backend.terminated_devices().is_empty() && fleet_is_empty(&fleet).await },
+        )
+        .await;
+        assert_eq!(
+            backend.terminate_attempts() as usize,
+            INLINE_ATTEMPTS + 2,
+            "the inline attempts, one failed background attempt, then a successful one"
+        );
+
+        handle.shutdown().await.expect("shutdown failed");
+    }
+
+    #[tokio::test]
+    async fn daemon_stops_retrying_a_failing_compensation_and_a_later_reap_reclaims_the_lease() {
+        const TTL_MS: u64 = 1_000;
+        let failing_attempts = INLINE_ATTEMPTS + BACKGROUND_ATTEMPTS;
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let socket_path = temp_dir.path().join("compensate-exhausted.sock");
+        let backend = Arc::new(FakeDeviceBackend::new());
+        let fleet = new_test_fleet(Arc::clone(&backend));
+        let handle = DaemonServer::bind(
+            socket_path.clone(),
+            Arc::clone(&fleet) as Arc<dyn FleetControl>,
+        )
+        .expect("bind")
+        .spawn();
+
+        // The teardown keeps failing for longer than the daemon retries.
+        backend.fail_next_terminates(failing_attempts, terminate_failure());
+        commit_undeliverable_lease(&backend, &socket_path, Some(TTL_MS)).await;
+        wait_until("every compensation attempt has been made", || async {
+            backend.terminate_attempts() as usize >= failing_attempts
+        })
+        .await;
+        // Having spent its budget, the daemon stops, although the next attempt would succeed.
+        tokio::time::sleep(2 * RETRY_INTERVAL).await;
+        assert_eq!(
+            backend.terminate_attempts() as usize,
+            failing_attempts,
+            "no terminate call may follow the exhausted retry budget"
+        );
+
+        // The clone is never forgotten: it stays leased, so its ports stay reserved, until
+        // something can actually tear it down.
+        let devices = fleet.list_devices().await.expect("list_devices");
+        let [device] = devices.as_slice() else {
+            panic!("expected exactly one tracked device, got {devices:?}");
+        };
+        let DeviceState::AgentBound { expires_at_ms, .. } = &device.state else {
+            panic!("expected the device to stay leased, got {:?}", device.state);
+        };
+        let expires_at_ms = *expires_at_ms;
+        let device_id = device.id.clone();
+
+        // Once the TTL passes, Fleet's reaper picks the lease up and `terminate` now succeeds.
+        wait_until("the lease expires", || async {
+            now_epoch_ms() >= expires_at_ms
+        })
+        .await;
+        let reaped = fleet
+            .reap_expired_leases()
+            .await
+            .expect("reap after expiry");
+        assert_eq!(reaped, vec![device_id]);
+        assert!(fleet_is_empty(&fleet).await);
+        assert_eq!(
+            backend.terminate_attempts() as usize,
+            failing_attempts + 1,
+            "the reap must be the only terminate call beyond the failed attempts"
+        );
+
+        handle.shutdown().await.expect("shutdown failed");
     }
 }

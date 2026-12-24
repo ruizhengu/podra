@@ -120,17 +120,34 @@ pub trait FleetControl: Send + Sync {
 2. **Takeover barrier & human guard invariant**: When `exec` or `snapshot` arrives with `Target::Lease(lease_id)` while that device is in `HumanTakeover`, `Fleet` emits `AgentActionParked` and **parks** the call on an internal `tokio::sync::Notify` until `resume_agent` fires or `takeover_wait_timeout` elapses (returning `PodraError::PausedByHuman { device_id, since_ms }`). Human operations (`Target::Human(device_id)`) are permitted on `Idle` and `HumanTakeover` devices and rejected with `PodraError::DeviceAlreadyLeased` while `AgentBound` (the human must call `pause_for_human` first). Per-device operation serialization prevents mid-flight backend overlap and event-order inversion.
 3. **Ephemeral cleanup invariant**: Releasing an ephemeral clone or expiring its TTL terminates the clone via `DeviceBackend::terminate`; only once `terminate` succeeds does `Fleet` release allocated ports and emit `LeaseChanged(Idle)` followed by `DeviceRemoved`. If `terminate` fails, allocated ports stay reserved and `DeviceRemoved` is not emitted so a live process cannot collide with a new clone.
 4. **RAM-floor invariant**: `acquire` probes host available memory (via an injectable `MemoryProbe`, outside synchronous locks) against `config.host_ram_floor_bytes` plus in-flight clone reservations before spawning a new clone, failing fast with `PodraError::InsufficientHostMemory`.
-5. **Single-retry offline recovery invariant**: When `DeviceBackend::exec` or `DeviceBackend::snapshot` fails with a recoverable offline error (`PodraError::DeviceOffline`), `Fleet` invokes `DeviceBackend::health_recover` once and retries the operation once if `Healthy`/`Recovered`.
+5. **Single-retry offline recovery invariant**: When `DeviceBackend::exec` or `DeviceBackend::snapshot` fails with a recoverable offline error (`PodraError::DeviceOffline`), `Fleet` invokes `DeviceBackend::health_recover` once and retries the operation once if `Healthy`/`Recovered`. Neither step runs once the device has been replaced under the same `DeviceId`: the operation then fails with `PodraError::DeviceNotFound` instead of reaching the replacement.
 6. **Audit event ordering**: Every state transition, parked call, and `exec`/`snapshot` call emits a strictly monotonically sequenced `FleetEvent` (`seq: u64`) covering `DeviceAdded`, `DeviceRemoved`, `LeaseChanged`, `TakeoverChanged`, `AgentActionParked`, `AgentActionStarted`, and `AgentActionFinished`.
+7. **Bounded inventory invariant**: `Fleet` tracks at most `MAX_MANAGED_DEVICES` devices and `MAX_SNAPSHOTS_PER_DEVICE` snapshots per device, and admits no metadata field beyond its byte cap or containing control characters. A `list_devices` response therefore always fits in a single daemon frame, whatever the backend reports.
 
 **Hidden Behind the Seam**:
 - Dynamic ADB console port (`5554, 5556, ...`) and gRPC port (`8554, 8556, ...`) allocation with cross-role collision checks and orphan duplicate-clone cleanup tracking.
-- Bounded metadata validation (`AgentIdentity`, `DeviceSpec`, `SnapshotOp`) ensuring committed state stays within daemon frame bounds.
+- Bounded metadata validation (`AgentIdentity`, `DeviceSpec`, `SnapshotOp`, and backend-reported device records) upholding the bounded inventory invariant.
 - In-flight spawn RAM reservation and cancel-safe port rollback on failure.
 - Background, explicit, and opportunistic TTL lease reaping (`reap_expired_leases`).
 - Per-`DeviceId` async operation serialization (`op_lock`) preserved across disconnect/reconnect cycles with per-record generation guards, plus `tokio::sync::Notify` takeover barriers with lost-wakeup-free waiter registration.
 - Startup QCOW2 lock & zombie-process sweeping (delivered with the real QEMU/ADB adapters in PR #2).
-- Unix domain socket JSON-RPC transport (`DaemonServer` / `DaemonClient`) implementing `FleetControl` transparently across process boundaries, with same-UID peer credential verification (`0o600` socket / `0o700` dir / `peer_cred`), per-path `flock` + inode-verified socket ownership, lease response-overflow compensation, and explicit subscription closure on upstream lag.
+- Unix domain socket JSON-RPC transport (`DaemonServer` / `DaemonClient`) implementing `FleetControl` transparently across process boundaries, with per-path `O_NOFOLLOW` `flock` and inode-verified socket ownership, compensation for undeliverable responses, and explicit subscription closure on upstream lag. Its trust boundary is specified below.
+
+**Daemon trust boundary** (`DaemonServer` / `DaemonClient`):
+
+- **Same user only.** The socket is created `0o600`, and both ends check the kernel's peer credentials: the server rejects a connection whose peer UID differs from its own before reading a request, and the client does the same before sending one. Daemon and clients must run as the same user; a daemon serving other users is not supported.
+- **A pathname both ends can trust.** Neither end uses a socket path that another local user could replace. The socket's directory must be owned by the daemon user and neither group- nor world-writable, and every directory above it must be owned by root or that user and not writable by any other user. The one exception is a root-owned directory carrying the sticky bit, such as `/tmp`: everyone may create entries there, but only the owner of an entry can remove or rename it. The client also refuses a socket path that is not a socket owned by the current user with owner-only permissions, so a symlink or a planted file is never contacted.
+- **Roles among same-user processes (opt-in).** By default every same-UID client has full `Fleet` authority, which is the intended model for a single-user workstation. A launcher that runs mutually untrusted clients — such as LLM-driven agents that must not release one another's leases or seize a human takeover — attaches `DaemonAuth` with `DaemonServer::with_auth` and gives each process only its own token:
+
+  | Role | May |
+  | --- | --- |
+  | `Human` | Everything, including `pause_for_human`, `resume_agent`, and `Target::Human` operations. |
+  | `Agent` | `list_devices`, `subscribe`, `acquire`, and `bind_agent`; `exec`, `snapshot`, and `release` on leases it was granted through the daemon. |
+  | `Observer` | `list_devices` and `subscribe` only. |
+
+  A request without a registered token is refused with `PodraError::Unauthorized`, and one outside the role with `PodraError::Forbidden`. Clients other than `Human` see other principals' lease IDs as `<redacted>` in inventory and events. Agent names, session IDs, and worktrees stay visible to every role, so that a client can see who holds a device; only the lease IDs that grant authority are hidden. Each token names exactly one principal, and registering a token twice is an error.
+  This separates clients that use the socket as intended. It is not a boundary against a same-UID process: such a process can read another process's memory or its token, and it can replace the socket file and impersonate the daemon to collect the token of every client that connects. Separating clients that do not trust each other to that degree needs separate OS users, which this version does not support. Tokens are still secrets: mint them with `DaemonAuth::issue_token`, never log them, and never store them where other users can read them. An `AuthToken` prints as redacted, so debug output of a client or of the token registry does not reveal one.
+- **Undeliverable responses are undone.** `Fleet` commits a lease or a takeover before the server writes the response. If that write fails, or the response exceeds the frame limit, the server releases the lease or resumes the agent, so that no state is left that the caller has no receipt for unless every attempt fails. A teardown that fails is retried three times inline and then up to five times in the background, 100 ms apart, and the server logs any follow-up it gives up on. A lease whose release keeps failing stays held, with its ports reserved, until a TTL reaper reclaims it (`Fleet::spawn_ttl_reaper`, or an explicit `reap_expired_leases`). A takeover whose resume keeps failing leaves the device paused until a human calls `resume_agent`.
 
 ---
 
@@ -160,11 +177,13 @@ pub trait DeviceBackend: Send + Sync {
 }
 ```
 
+**Instance-binding contract**: A `DeviceHandle` names one device *instance*, not merely a `DeviceId`. `Fleet` can retire a device (USB unplug, emulator exit) and later manage a different instance under the same ID while an operation it authorized is still running. Adapters therefore resolve a handle to its instance before their first `.await` and fail with `PodraError::DeviceNotFound` instead of looking the device up by ID afterwards. An adapter that re-resolves by ID could apply a stale operation to the replacement instance, which no `Fleet`-side guard can undo.
+
 **Adapters at Seam 2**:
 1. **`AndroidEmulatorAdapter` (Planned PR #2)**: `-read-only -no-window -no-snapshot-save` QCOW2 clones, per-PID `-grpc-use-jwt` client, pure-Rust ADB client, and startup QCOW2 lock / zombie sweeper.
 2. **`AndroidUsbAdapter` (Planned PR #2)**: Physical USB/Wi-Fi Android devices via ADB with ghost/offline recovery (`health_recover`) and explicit `UnsupportedOnPhysicalDevice` for clone/snapshot operations.
 3. **`IosSimulatorAdapter` (v0.2)**: Wraps `xcrun simctl`.
-4. **`FakeDeviceBackend` (`podra_core::testing`)**: Deterministic in-memory adapter with snapshot tables, operation recording, latency, and fault injection for integration tests across `podra-core`, `podra-cli`, and `podra-app`.
+4. **`FakeDeviceBackend` (`podra_core::testing`)**: Deterministic in-memory adapter with snapshot tables, operation recording, latency, fault injection, and per-instance identity enforcement for integration tests across `podra-core`, `podra-cli`, and `podra-app`.
 
 ---
 

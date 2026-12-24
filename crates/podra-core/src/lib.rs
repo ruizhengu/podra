@@ -13,7 +13,7 @@ pub use backend::{
     CloneSpec, DeviceBackend, DeviceHandle, DiscoveredDevice, HealthState, SpawnedDevice,
 };
 pub use config::{FleetConfig, MemoryProbe, SystemMemoryProbe};
-pub use daemon::{DaemonClient, DaemonHandle, DaemonServer};
+pub use daemon::{AuthToken, ClientRole, DaemonAuth, DaemonClient, DaemonHandle, DaemonServer};
 pub use error::PodraError;
 pub use fleet::{Fleet, FleetControl};
 pub use types::{

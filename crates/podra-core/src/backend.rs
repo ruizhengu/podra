@@ -62,6 +62,17 @@ pub enum HealthState {
 
 /// Seam 2: narrow execution interface translating logical device operations
 /// into platform-specific runtime calls (Android Emulator, USB ADB, iOS Simulator, Fake).
+///
+/// # Instance binding
+///
+/// A [`DeviceHandle`] names one concrete device *instance*, not just a [`DeviceId`]. Fleet can
+/// retire a device (USB unplug, emulator exit) and later manage a different instance under the
+/// same `DeviceId` while an operation authorized for the retired instance is still running.
+/// Adapters must bind each operation to the instance that existed when the call started: resolve
+/// the handle to its instance before the first `.await`, and fail with
+/// [`PodraError::DeviceNotFound`] rather than re-resolving `handle.id` afterwards. An adapter
+/// that looks the device up by ID after awaiting can apply a stale operation to the replacement
+/// instance, which no Fleet-side guard can undo.
 #[async_trait]
 pub trait DeviceBackend: Send + Sync {
     async fn discover(&self) -> Result<Vec<DiscoveredDevice>, PodraError>;

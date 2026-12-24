@@ -11,8 +11,9 @@ use crate::config::{FleetConfig, MemoryProbe, SystemMemoryProbe};
 use crate::error::PodraError;
 use crate::types::{
     AcquireRequest, AgentIdentity, DeviceId, DeviceKind, DeviceOp, DeviceOpResult, DeviceSnapshot,
-    DeviceSpec, DeviceState, FleetEvent, FleetEventKind, Lease, LeaseId, MAX_SNAPSHOTS_PER_DEVICE,
-    SnapshotInfo, SnapshotOp, TakeoverTicket, Target, now_epoch_ms,
+    DeviceSpec, DeviceState, FleetEvent, FleetEventKind, Lease, LeaseId, MAX_MANAGED_DEVICES,
+    MAX_SNAPSHOTS_PER_DEVICE, SnapshotInfo, SnapshotOp, TakeoverTicket, Target, now_epoch_ms,
+    validate_device_metadata,
 };
 
 /// Seam 1: unified control-plane interface consumed by CLI, MCP, GUI, and daemon transport.
@@ -608,6 +609,24 @@ impl<B: DeviceBackend + 'static> Fleet<B> {
                 if state.devices.contains_key(&id) {
                     continue;
                 }
+                if state.devices.len() >= MAX_MANAGED_DEVICES {
+                    tracing::warn!(
+                        device_id = %id,
+                        max = MAX_MANAGED_DEVICES,
+                        "ignoring discovered device beyond MAX_MANAGED_DEVICES"
+                    );
+                    continue;
+                }
+                if let Err(err) =
+                    validate_device_metadata(&id, &dev.name, &dev.handle.serial, &dev.snapshots)
+                {
+                    tracing::warn!(
+                        device_id = %id,
+                        error = %err,
+                        "ignoring discovered device with invalid metadata"
+                    );
+                    continue;
+                }
                 if let Some(port) = dev.handle.console_port {
                     state.used_ports.insert(port);
                 }
@@ -866,7 +885,16 @@ impl<B: DeviceBackend + 'static> Fleet<B> {
                     .host_ram_floor_bytes
                     .saturating_add(self.config.clone_ram_estimate_bytes);
 
-                let capacity_result = if projected_available < required_bytes {
+                let capacity_result = if state
+                    .devices
+                    .len()
+                    .saturating_add(state.in_flight_spawn_ports.len())
+                    >= MAX_MANAGED_DEVICES
+                {
+                    Err(PodraError::DeviceCapacityReached {
+                        max_devices: MAX_MANAGED_DEVICES,
+                    })
+                } else if projected_available < required_bytes {
                     Err(PodraError::InsufficientHostMemory {
                         available_bytes: projected_available,
                         required_bytes,
@@ -917,22 +945,32 @@ impl<B: DeviceBackend + 'static> Fleet<B> {
         let reserved_ports = reservation.ports;
         let device_id = spawned.handle.id.clone();
 
-        let orphan_id = {
+        let (orphan_id, rejection) = {
             let mut state = self.lock_state();
-            if state.devices.contains_key(&device_id) {
-                // Backend returned a colliding DeviceId: commit the port reservation into
-                // `orphan_clones` so the ports stay reserved until `terminate()` succeeds
-                // (even if cleanup fails or this call is cancelled).
-                reservation.commit(&mut state);
-                state.next_orphan_id = state.next_orphan_id.saturating_add(1);
-                let orphan_id = state.next_orphan_id;
-                state.orphan_clones.push(OrphanClone {
-                    id: orphan_id,
-                    handle: spawned.handle,
-                    reserved_ports,
-                });
-                orphan_id
-            } else {
+            let rejection = validate_device_metadata(
+                &device_id,
+                &spawned.name,
+                &spawned.handle.serial,
+                &spawned.snapshots,
+            )
+            .err()
+            .or_else(|| {
+                if state.devices.contains_key(&device_id) {
+                    Some(PodraError::Backend {
+                        message: format!("backend returned duplicate device id: {device_id}"),
+                    })
+                } else if state.devices.len() >= MAX_MANAGED_DEVICES {
+                    // Discovery can admit other devices while this clone spawns, so the cap is
+                    // enforced again under the same lock that would commit the device.
+                    Some(PodraError::DeviceCapacityReached {
+                        max_devices: MAX_MANAGED_DEVICES,
+                    })
+                } else {
+                    None
+                }
+            });
+
+            let Some(rejection) = rejection else {
                 let now = now_epoch_ms();
                 let expires_at_ms = now.saturating_add(ttl_ms);
                 let lease_id = LeaseId::generate();
@@ -973,7 +1011,20 @@ impl<B: DeviceBackend + 'static> Fleet<B> {
                     },
                 );
                 return Ok(lease);
-            }
+            };
+
+            // The clone cannot be tracked (colliding DeviceId, invalid metadata, or a full
+            // fleet): commit the port reservation into `orphan_clones` so the ports stay reserved
+            // until `terminate()` succeeds (even if cleanup fails or this call is cancelled).
+            reservation.commit(&mut state);
+            state.next_orphan_id = state.next_orphan_id.saturating_add(1);
+            let orphan_id = state.next_orphan_id;
+            state.orphan_clones.push(OrphanClone {
+                id: orphan_id,
+                handle: spawned.handle,
+                reserved_ports,
+            });
+            (orphan_id, rejection)
         };
 
         if let Err(err) = self.try_terminate_orphan(orphan_id).await {
@@ -981,12 +1032,10 @@ impl<B: DeviceBackend + 'static> Fleet<B> {
                 %device_id,
                 orphan_id,
                 error = %err,
-                "failed to terminate duplicate clone; retaining port reservation for retry"
+                "failed to terminate rejected clone; retaining port reservation for retry"
             );
         }
-        Err(PodraError::Backend {
-            message: format!("backend returned duplicate device id: {device_id}"),
-        })
+        Err(rejection)
     }
 
     async fn acquire_existing_idle(
@@ -1347,17 +1396,41 @@ impl<B: DeviceBackend + 'static> Fleet<B> {
     async fn run_with_recovery<T, F, Fut>(
         &self,
         handle: &DeviceHandle,
+        device_generation: u64,
         op: F,
     ) -> Result<T, PodraError>
     where
         F: Fn() -> Fut,
         Fut: Future<Output = Result<T, PodraError>>,
     {
+        // A backend binds each call to whichever device instance answers to `handle` when the
+        // call starts, and discovery can replace that instance while a call is running. Recovery
+        // and the retry are therefore allowed only while `handle` still names the device this
+        // operation was authorized for.
+        let replaced = || {
+            self.lock_state()
+                .devices
+                .get(&handle.id)
+                .is_none_or(|dev| dev.generation != device_generation)
+        };
+        let not_found = || PodraError::DeviceNotFound {
+            device_id: handle.id.clone(),
+        };
+
         match op().await {
             Ok(value) => Ok(value),
             Err(err) if err.is_recoverable_device_error() => {
+                if replaced() {
+                    return Err(not_found());
+                }
                 match self.backend.health_recover(handle).await {
-                    Ok(HealthState::Healthy | HealthState::Recovered) => op().await,
+                    Ok(HealthState::Healthy | HealthState::Recovered) => {
+                        if replaced() {
+                            Err(not_found())
+                        } else {
+                            op().await
+                        }
+                    }
                     Ok(HealthState::Unhealthy { reason }) => {
                         tracing::warn!(
                             device_id = %handle.id,
@@ -1406,7 +1479,9 @@ impl<B: DeviceBackend + 'static> Fleet<B> {
                 completed: false,
             });
 
-        let res = self.run_with_recovery(&handle, || op(handle.clone())).await;
+        let res = self
+            .run_with_recovery(&handle, device_generation, || op(handle.clone()))
+            .await;
 
         {
             let mut state = self.lock_state();
@@ -1843,7 +1918,21 @@ impl<B: DeviceBackend + 'static> FleetControl for Fleet<B> {
                 if let Some(dev) = state.devices.get_mut(device_id)
                     && dev.generation == expected_gen
                 {
-                    dev.snapshots = info.snapshots.clone();
+                    if validate_device_metadata(
+                        device_id,
+                        &dev.name,
+                        &dev.handle.serial,
+                        &info.snapshots,
+                    )
+                    .is_ok()
+                    {
+                        dev.snapshots = info.snapshots.clone();
+                    } else {
+                        tracing::warn!(
+                            %device_id,
+                            "ignoring invalid snapshot list returned by backend"
+                        );
+                    }
                 }
             },
         )

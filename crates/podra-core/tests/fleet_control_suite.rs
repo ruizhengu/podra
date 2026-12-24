@@ -2,14 +2,20 @@ use std::collections::HashSet;
 use std::os::unix::net::UnixListener as StdUnixListener;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use podra_core::testing::{FakeDeviceBackend, FakeMemoryProbe};
 use podra_core::{
-    AcquireRequest, AgentIdentity, DaemonClient, DaemonHandle, DaemonServer, DeviceHandle,
-    DeviceId, DeviceKind, DeviceOp, DeviceOpResult, DeviceSpec, DeviceState, DiscoveredDevice,
-    Fleet, FleetConfig, FleetControl, FleetEvent, FleetEventKind, HealthState, LeaseId,
-    MemoryProbe, PodraError, SnapshotOp, Target, types::MAX_SNAPSHOTS_PER_DEVICE,
+    AcquireRequest, AgentIdentity, CloneSpec, DaemonClient, DaemonHandle, DaemonServer,
+    DeviceBackend, DeviceHandle, DeviceId, DeviceKind, DeviceOp, DeviceOpResult, DeviceSpec,
+    DeviceState, DiscoveredDevice, Fleet, FleetConfig, FleetControl, FleetEvent, FleetEventKind,
+    HealthState, LeaseId, MemoryProbe, PodraError, SnapshotInfo, SnapshotOp, SpawnedDevice, Target,
+    types::{
+        MAX_AGENT_NAME_BYTES, MAX_AGENT_SESSION_ID_BYTES, MAX_AGENT_WORKTREE_BYTES,
+        MAX_MANAGED_DEVICES, MAX_METADATA_FIELD_BYTES, MAX_SNAPSHOTS_PER_DEVICE,
+    },
 };
 use tempfile::TempDir;
 use tokio::net::UnixStream;
@@ -3176,12 +3182,16 @@ async fn scenario_takeover_timeout_starts_when_parked_not_while_waiting_on_op_lo
     backend: Arc<FakeDeviceBackend>,
 ) {
     // takeover_wait_timeout is 150ms. Op 1 holds op_lock for 180ms (> takeover_wait_timeout),
-    // Op 2 queues behind Op 1 on op_lock, human pauses after Op 1 finishes, then resumes quickly
-    // (30ms later). Op 2 must succeed because the 150ms takeover budget starts when it parks!
+    // pause_for_human queues in FIFO slot 1 behind Op 1, and Op 2 queues in FIFO slot 2 behind
+    // pause_for_human. After Op 1 finishes, pause_for_human enters HumanTakeover FIRST and Op 2
+    // deterministically parks (emitting AgentActionParked for ui_tree). Resuming within 150ms
+    // MUST let Op 2 succeed — proving the takeover budget starts when parked, not on op_lock wait.
     let lease = control
         .acquire(AcquireRequest::ephemeral(AgentIdentity::new("claude")))
         .await
         .expect("acquire failed");
+
+    let mut events = control.subscribe().await.expect("subscribe failed");
 
     let op1_gate = backend.arm_exec_gate();
     let ctrl_1 = Arc::clone(&control);
@@ -3195,7 +3205,17 @@ async fn scenario_takeover_timeout_starts_when_parked_not_while_waiting_on_op_lo
         .await
         .expect("op1 did not enter backend");
 
-    // Start Op 2 while Op 1 holds op_lock, and wait longer than takeover_wait_timeout (180ms > 150ms).
+    // Queue pause_for_human ahead of Op 2. tokio's mutex admits waiters in the order they arrive,
+    // and the daemon variant needs a few runtime turns to deliver the request, so yield briefly.
+    // Should the pause ever lose that race, Op 2 would finish before the takeover starts and the
+    // parked-event assertion below would fail instead of passing vacuously.
+    let ctrl_pause = Arc::clone(&control);
+    let dev_id = lease.device_id.clone();
+    let pause_task = tokio::spawn(async move { ctrl_pause.pause_for_human(&dev_id).await });
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert!(!pause_task.is_finished());
+
+    // Queue Op 2 behind pause_for_human and hold Op 1 longer than takeover_wait_timeout (180ms > 150ms).
     let ctrl_2 = Arc::clone(&control);
     let lease_2 = lease.id.clone();
     let op2_task =
@@ -3203,13 +3223,7 @@ async fn scenario_takeover_timeout_starts_when_parked_not_while_waiting_on_op_lo
     tokio::time::sleep(Duration::from_millis(180)).await;
     assert!(!op2_task.is_finished());
 
-    // Pause right before releasing Op 1; pause waits on op_lock or takes over, and Op 2 may park.
-    let mut events = control.subscribe().await.expect("subscribe failed");
-    let ctrl_pause = Arc::clone(&control);
-    let dev_id = lease.device_id.clone();
-    let pause_task = tokio::spawn(async move { ctrl_pause.pause_for_human(&dev_id).await });
-    tokio::task::yield_now().await;
-
+    // Release Op 1: pause_for_human commits HumanTakeover, then Op 2 MUST park and emit AgentActionParked.
     op1_gate.release();
     op1_task.await.expect("op1 panicked").expect("op1 failed");
     pause_task
@@ -3217,9 +3231,23 @@ async fn scenario_takeover_timeout_starts_when_parked_not_while_waiting_on_op_lo
         .expect("pause panicked")
         .expect("pause failed");
 
-    // Wait briefly so if op2 parked on takeover it experiences real paused time (< 150ms),
-    // then resume and verify op2 succeeds instead of timing out immediately.
-    tokio::time::sleep(Duration::from_millis(25)).await;
+    let parked_events = collect_events_until(&mut events, Duration::from_secs(2), |evs| {
+        evs.iter().any(|e| {
+            matches!(
+                &e.kind,
+                FleetEventKind::AgentActionParked { action, .. } if action == "ui_tree"
+            )
+        })
+    })
+    .await;
+    assert_strictly_increasing_seq(&parked_events);
+
+    // Hold HumanTakeover briefly (< 150ms) and assert Op 2 is still parked, then resume.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+        !op2_task.is_finished(),
+        "op2 must remain parked during HumanTakeover instead of timing out immediately"
+    );
     control
         .resume_agent(&lease.device_id)
         .await
@@ -3273,14 +3301,11 @@ async fn daemon_takeover_timeout_starts_when_parked_not_while_waiting_on_op_lock
     harness.shutdown().await;
 }
 
-#[tokio::test]
-async fn in_process_refresh_devices_preserves_op_serialization_and_blocks_stale_snapshot_overwrite()
-{
-    let harness = InProcessHarness::new(16 * GIB);
-    let dev_id = DeviceId::new("emu-reconnect");
-    let make_dev = |snaps: Vec<String>| DiscoveredDevice {
+/// A discovered emulator as a backend reports it in `discover`.
+fn emulator_device(snapshots: &[&str]) -> DiscoveredDevice {
+    DiscoveredDevice {
         handle: DeviceHandle {
-            id: dev_id.clone(),
+            id: DeviceId::new("emu-reconnect"),
             kind: DeviceKind::AndroidEmulator,
             serial: "emulator-5554".to_owned(),
             console_port: Some(5554),
@@ -3288,24 +3313,29 @@ async fn in_process_refresh_devices_preserves_op_serialization_and_blocks_stale_
         },
         name: "Pixel".to_owned(),
         api_level: Some(35),
-        snapshots: snaps,
-    };
-    harness
-        .backend
-        .add_discovered_device(make_dev(vec!["initial".to_owned()]));
+        snapshots: snapshots.iter().map(|s| (*s).to_owned()).collect(),
+    }
+}
 
-    let lease_a = harness
-        .fleet
+async fn scenario_refresh_devices_preserves_op_serialization_and_rejects_stale_snapshot(
+    control: Arc<dyn FleetControl>,
+    backend: &FakeDeviceBackend,
+    server_fleet: &Fleet<FakeDeviceBackend>,
+) {
+    let dev_id = DeviceId::new("emu-reconnect");
+    backend.add_discovered_device(emulator_device(&["initial"]));
+
+    let lease_a = control
         .bind_agent(AgentIdentity::new("agent-a"), &dev_id)
         .await
         .expect("bind A failed");
 
     // 1. Start a gated snapshot save under lease A, then disconnect & reconnect the same DeviceId.
-    let snap_gate = harness.backend.arm_snapshot_gate();
-    let fleet_a = Arc::clone(&harness.fleet);
+    let snap_gate = backend.arm_snapshot_gate();
+    let snapshotting = Arc::clone(&control);
     let lease_a_id = lease_a.id.clone();
     let snap_task_a = tokio::spawn(async move {
-        fleet_a
+        snapshotting
             .snapshot(
                 Target::Lease(lease_a_id),
                 SnapshotOp::Save {
@@ -3318,27 +3348,23 @@ async fn in_process_refresh_devices_preserves_op_serialization_and_blocks_stale_
         .await
         .expect("snapshot A did not enter backend");
 
-    assert!(harness.backend.remove_discovered_device(&dev_id));
-    harness
-        .fleet
+    assert!(backend.remove_discovered_device(&dev_id));
+    server_fleet
         .refresh_devices()
         .await
         .expect("refresh remove failed");
-    harness
-        .backend
-        .add_discovered_device(make_dev(vec!["fresh_after_reconnect".to_owned()]));
-    harness
-        .fleet
+    backend.add_discovered_device(emulator_device(&["fresh_after_reconnect"]));
+    server_fleet
         .refresh_devices()
         .await
         .expect("refresh re-add failed");
 
     // 2. Attempting to bind B on the reconnected device must wait on the preserved op_lock
     //    until A's in-flight snapshot finishes!
-    let fleet_b = Arc::clone(&harness.fleet);
+    let binding = Arc::clone(&control);
     let dev_id_b = dev_id.clone();
     let mut bind_task_b = tokio::spawn(async move {
-        fleet_b
+        binding
             .bind_agent(AgentIdentity::new("agent-b"), &dev_id_b)
             .await
     });
@@ -3349,30 +3375,51 @@ async fn in_process_refresh_devices_preserves_op_serialization_and_blocks_stale_
         "bind_agent on reconnected device must wait for in-flight op from previous generation"
     );
 
-    // 3. Release A's snapshot: A finishes cleanly, B now binds, AND A's stale snapshot result
-    //    must NOT overwrite the reconnected device's fresh snapshot inventory!
+    // 3. Release A's snapshot: because the old backend instance was replaced, A cleanly fails
+    //    with DeviceNotFound instead of mutating the replacement, B now binds, and the reconnected
+    //    device's fresh snapshot inventory stays intact!
     snap_gate.release();
-    snap_task_a
+    let snap_a_err = snap_task_a
         .await
         .expect("snap A panicked")
-        .expect("snap A failed");
-    let _lease_b = tokio::time::timeout(Duration::from_secs(2), bind_task_b)
+        .expect_err("stale snapshot for replaced device instance must return DeviceNotFound");
+    assert_eq!(snap_a_err, PodraError::DeviceNotFound { device_id: dev_id });
+    tokio::time::timeout(Duration::from_secs(2), bind_task_b)
         .await
         .expect("bind B did not unblock after A finished")
         .expect("bind B panicked")
         .expect("bind B failed");
 
-    let listed = harness
-        .fleet
-        .list_devices()
-        .await
-        .expect("list_devices failed");
+    let listed = control.list_devices().await.expect("list_devices failed");
     assert_eq!(listed.len(), 1);
     assert_eq!(
         listed[0].snapshots,
         vec!["fresh_after_reconnect".to_owned()],
         "stale snapshot completion from previous generation must not overwrite reconnected record"
     );
+}
+
+#[tokio::test]
+async fn in_process_refresh_devices_preserves_op_serialization_and_rejects_stale_snapshot() {
+    let harness = InProcessHarness::new(16 * GIB);
+    scenario_refresh_devices_preserves_op_serialization_and_rejects_stale_snapshot(
+        harness.control(),
+        &harness.backend,
+        &harness.fleet,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn daemon_refresh_devices_preserves_op_serialization_and_rejects_stale_snapshot() {
+    let harness = DaemonHarness::new(16 * GIB);
+    scenario_refresh_devices_preserves_op_serialization_and_rejects_stale_snapshot(
+        harness.client(),
+        &harness.backend,
+        &harness.fleet,
+    )
+    .await;
+    harness.shutdown().await;
 }
 
 #[tokio::test]
@@ -3431,4 +3478,668 @@ async fn daemon_concurrent_bind_serializes_stale_socket_replacement() {
         .expect("winning daemon must remain reachable");
     assert!(devices.is_empty());
     handle.shutdown().await.expect("shutdown failed");
+}
+
+#[tokio::test]
+async fn in_process_fake_backend_rejects_late_ops_for_replaced_instance() {
+    let backend = Arc::new(FakeDeviceBackend::new());
+    let dev_id = DeviceId::new("emu-reuse");
+    let make = |snaps: Vec<String>| DiscoveredDevice {
+        handle: DeviceHandle {
+            id: dev_id.clone(),
+            kind: DeviceKind::AndroidEmulator,
+            serial: "emulator-5554".to_owned(),
+            console_port: Some(5554),
+            grpc_port: Some(8554),
+        },
+        name: "Pixel".to_owned(),
+        api_level: Some(35),
+        snapshots: snaps,
+    };
+    let old_handle = backend.add_discovered_device(make(vec!["old".to_owned()]));
+    let snap_gate = backend.arm_snapshot_gate();
+
+    let b2 = Arc::clone(&backend);
+    let h2 = old_handle.clone();
+    let old_op = tokio::spawn(async move {
+        b2.snapshot(
+            &h2,
+            SnapshotOp::Save {
+                name: "from_old_instance".to_owned(),
+            },
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), snap_gate.wait_entered())
+        .await
+        .expect("snap entered");
+
+    // Replace the device under the exact same DeviceId.
+    backend.remove_discovered_device(&dev_id);
+    let new_handle = backend.add_discovered_device(make(vec!["fresh".to_owned()]));
+    snap_gate.release();
+
+    let old_res = old_op.await.expect("join");
+    assert!(matches!(old_res, Err(PodraError::DeviceNotFound { .. })));
+
+    let new_info = backend
+        .snapshot(&new_handle, SnapshotOp::List)
+        .await
+        .expect("list new");
+    assert_eq!(new_info.snapshots, vec!["fresh".to_owned()]);
+
+    // The same holds for `exec`: an operation started against the old instance must not run
+    // against the replacement that afterwards answers to the same DeviceId.
+    let exec_gate = backend.arm_exec_gate();
+    let b3 = Arc::clone(&backend);
+    let h3 = old_handle.clone();
+    let old_exec = tokio::spawn(async move {
+        b3.exec(
+            &h3,
+            DeviceOp::AppInstall {
+                apk_path: "from-old-instance.apk".to_owned(),
+            },
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), exec_gate.wait_entered())
+        .await
+        .expect("exec entered");
+    backend.remove_discovered_device(&dev_id);
+    backend.add_discovered_device(make(vec!["newest".to_owned()]));
+    exec_gate.release();
+
+    let exec_res = old_exec.await.expect("join exec");
+    assert!(matches!(exec_res, Err(PodraError::DeviceNotFound { .. })));
+    assert!(
+        backend.executed_ops().is_empty(),
+        "an operation for a replaced instance must not reach the replacement: {:?}",
+        backend.executed_ops()
+    );
+
+    // ...and for `terminate`: tearing down the old instance must not remove the replacement.
+    let terminate_gate = backend.arm_terminate_gate();
+    let b4 = Arc::clone(&backend);
+    let h4 = old_handle.clone();
+    let old_terminate = tokio::spawn(async move { b4.terminate(&h4).await });
+    tokio::time::timeout(Duration::from_secs(2), terminate_gate.wait_entered())
+        .await
+        .expect("terminate entered");
+    backend.remove_discovered_device(&dev_id);
+    let final_handle = backend.add_discovered_device(make(vec!["final".to_owned()]));
+    terminate_gate.release();
+
+    let terminate_res = old_terminate.await.expect("join terminate");
+    assert!(matches!(
+        terminate_res,
+        Err(PodraError::DeviceNotFound { .. })
+    ));
+    assert!(backend.terminated_devices().is_empty());
+    let final_info = backend
+        .snapshot(&final_handle, SnapshotOp::List)
+        .await
+        .expect("the replacement must survive a stale terminate");
+    assert_eq!(final_info.snapshots, vec!["final".to_owned()]);
+}
+
+// ============================================================================
+// Bounded inventory: identical in-process and over the socket
+// ============================================================================
+
+async fn scenario_enforces_max_managed_devices_and_rejects_control_chars(
+    control: Arc<dyn FleetControl>,
+    backend: &FakeDeviceBackend,
+    server_fleet: &Fleet<FakeDeviceBackend>,
+) {
+    let ctrl_err = control
+        .acquire(AcquireRequest::ephemeral(AgentIdentity::new("bad\x00name")))
+        .await
+        .expect_err("control characters in agent metadata must be rejected");
+    assert!(matches!(ctrl_err, PodraError::InvalidInput { .. }));
+
+    let snap_err = control
+        .acquire(AcquireRequest {
+            agent: AgentIdentity::new("claude"),
+            spec: DeviceSpec {
+                snapshot_name: Some("snap\nline".to_owned()),
+                ..Default::default()
+            },
+            ephemeral: true,
+            ttl_ms: None,
+        })
+        .await
+        .expect_err("control characters in snapshot_name must be rejected");
+    assert!(matches!(snap_err, PodraError::InvalidInput { .. }));
+
+    // A device whose reported metadata Fleet could not store within its bounds is not tracked.
+    // One rule per device, so that a missing rule cannot hide behind another, and while the
+    // fleet is still empty, so that the device cap cannot hide behind them either.
+    backend.add_discovered_device(usb_device(
+        "usb-too-many-snapshots",
+        "Too many snapshots",
+        "SER-TOO-MANY",
+        (0..(MAX_SNAPSHOTS_PER_DEVICE + 1))
+            .map(|snap| format!("snap-{snap}"))
+            .collect(),
+    ));
+    backend.add_discovered_device(usb_device(
+        "usb-name-too-long",
+        "n".repeat(MAX_METADATA_FIELD_BYTES + 1),
+        "SER-TOO-LONG",
+        Vec::new(),
+    ));
+    backend.add_discovered_device(usb_device(
+        "usb-control-characters",
+        "Control characters",
+        "SER\u{0007}",
+        Vec::new(),
+    ));
+    server_fleet
+        .refresh_devices()
+        .await
+        .expect("refresh_devices failed");
+    assert!(
+        control
+            .list_devices()
+            .await
+            .expect("list_devices failed")
+            .is_empty(),
+        "a device whose metadata exceeds the bounds must be ignored"
+    );
+
+    // Discovery reports more devices than the fleet may track; inventory must stay capped.
+    for i in 0..(MAX_MANAGED_DEVICES + 5) {
+        backend.add_usb_device(
+            DeviceId::new(format!("usb-{i:03}")),
+            format!("Phone {i}"),
+            format!("SER-{i:03}"),
+            Some(35),
+        );
+    }
+    server_fleet
+        .refresh_devices()
+        .await
+        .expect("refresh_devices failed");
+    let listed = control.list_devices().await.expect("list_devices failed");
+    assert_eq!(listed.len(), MAX_MANAGED_DEVICES);
+
+    let overflow = control
+        .acquire(AcquireRequest::ephemeral(AgentIdentity::new("overflow")))
+        .await
+        .expect_err("acquire past MAX_MANAGED_DEVICES must fail");
+    assert_eq!(
+        overflow,
+        PodraError::DeviceCapacityReached {
+            max_devices: MAX_MANAGED_DEVICES
+        }
+    );
+}
+
+async fn scenario_clone_that_would_exceed_device_cap_mid_flight_is_rejected_and_terminated(
+    control: Arc<dyn FleetControl>,
+    backend: &FakeDeviceBackend,
+    server_fleet: &Fleet<FakeDeviceBackend>,
+) {
+    // Leave room for exactly one more device when the clone starts spawning.
+    for i in 0..(MAX_MANAGED_DEVICES - 2) {
+        backend.add_usb_device(
+            DeviceId::new(format!("usb-{i:03}")),
+            format!("Phone {i}"),
+            format!("SER-{i:03}"),
+            Some(35),
+        );
+    }
+    server_fleet
+        .refresh_devices()
+        .await
+        .expect("refresh_devices failed");
+
+    let spawn_gate = backend.arm_spawn_gate();
+    let acquiring = Arc::clone(&control);
+    let acquire_task = tokio::spawn(async move {
+        acquiring
+            .acquire(AcquireRequest::ephemeral(AgentIdentity::new("claude")))
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), spawn_gate.wait_entered())
+        .await
+        .expect("spawn did not enter the backend");
+
+    // Discovery fills the fleet to the cap while the clone is still starting.
+    for i in (MAX_MANAGED_DEVICES - 2)..MAX_MANAGED_DEVICES {
+        backend.add_usb_device(
+            DeviceId::new(format!("usb-{i:03}")),
+            format!("Phone {i}"),
+            format!("SER-{i:03}"),
+            Some(35),
+        );
+    }
+    server_fleet
+        .refresh_devices()
+        .await
+        .expect("refresh_devices failed");
+    assert_eq!(
+        control.list_devices().await.expect("list").len(),
+        MAX_MANAGED_DEVICES
+    );
+
+    spawn_gate.release();
+    let err = acquire_task
+        .await
+        .expect("acquire panicked")
+        .expect_err("a clone that would push the fleet past the cap must be rejected");
+    assert_eq!(
+        err,
+        PodraError::DeviceCapacityReached {
+            max_devices: MAX_MANAGED_DEVICES
+        }
+    );
+
+    // The cap holds exactly, and the clone nobody holds a lease for was torn down.
+    let listed = control.list_devices().await.expect("list_devices failed");
+    assert_eq!(listed.len(), MAX_MANAGED_DEVICES);
+    let terminated = backend.terminated_devices();
+    assert_eq!(terminated.len(), 1, "the rejected clone must be terminated");
+    assert!(terminated[0].as_str().starts_with("emu-clone-"));
+}
+
+/// A USB device as a backend reports it in `discover`.
+fn usb_device(
+    id: &str,
+    name: impl Into<String>,
+    serial: impl Into<String>,
+    snapshots: Vec<String>,
+) -> DiscoveredDevice {
+    DiscoveredDevice {
+        handle: DeviceHandle {
+            id: DeviceId::new(id),
+            kind: DeviceKind::AndroidUsb,
+            serial: serial.into(),
+            console_port: None,
+            grpc_port: None,
+        },
+        name: name.into(),
+        api_level: Some(35),
+        snapshots,
+    }
+}
+
+/// A string of exactly `max_bytes`, distinct per `unique`. `"` fills it because JSON doubles that
+/// character, which makes a record built from these the largest one that can be stored at all.
+fn maximal_field(unique: usize, max_bytes: usize) -> String {
+    format!("{unique:03}{}", "\"".repeat(max_bytes - 3))
+}
+
+async fn scenario_largest_possible_inventory_is_listed_in_full(
+    control: Arc<dyn FleetControl>,
+    backend: &FakeDeviceBackend,
+    server_fleet: &Fleet<FakeDeviceBackend>,
+) {
+    for i in 0..(MAX_MANAGED_DEVICES + 5) {
+        backend.add_discovered_device(usb_device(
+            &maximal_field(i, MAX_METADATA_FIELD_BYTES),
+            maximal_field(i, MAX_METADATA_FIELD_BYTES),
+            maximal_field(i, MAX_METADATA_FIELD_BYTES),
+            (0..MAX_SNAPSHOTS_PER_DEVICE)
+                .map(|snap| maximal_field(snap, MAX_METADATA_FIELD_BYTES))
+                .collect(),
+        ));
+    }
+    server_fleet
+        .refresh_devices()
+        .await
+        .expect("refresh_devices failed");
+
+    // Over the socket a refusal to answer would surface here: a frame larger than the daemon
+    // accepts cannot be written, so the most the fleet can track must still fit in one.
+    let idle = control
+        .list_devices()
+        .await
+        .expect("a full inventory of idle devices must be listed");
+    assert_eq!(idle.len(), MAX_MANAGED_DEVICES);
+
+    // A bound device also carries its agent's identity and lease, which makes it larger still.
+    for (i, device) in idle.iter().enumerate() {
+        let agent = AgentIdentity::new(maximal_field(i, MAX_AGENT_NAME_BYTES))
+            .with_session_id(maximal_field(i, MAX_AGENT_SESSION_ID_BYTES))
+            .with_worktree("\"".repeat(MAX_AGENT_WORKTREE_BYTES));
+        control
+            .bind_agent(agent, &device.id)
+            .await
+            .expect("bind_agent failed on a fleet at the device cap");
+    }
+
+    let bound = control
+        .list_devices()
+        .await
+        .expect("a full inventory of bound devices must be listed");
+    assert_eq!(bound.len(), MAX_MANAGED_DEVICES);
+    for device in &bound {
+        assert_eq!(device.snapshots.len(), MAX_SNAPSHOTS_PER_DEVICE);
+        let DeviceState::AgentBound { agent, .. } = &device.state else {
+            panic!("{} must still be bound", device.id);
+        };
+        assert_eq!(
+            agent.worktree.as_deref().map(str::len),
+            Some(MAX_AGENT_WORKTREE_BYTES)
+        );
+    }
+}
+
+#[tokio::test]
+async fn in_process_enforces_max_managed_devices_and_rejects_control_chars() {
+    let harness = InProcessHarness::new(16 * GIB);
+    scenario_enforces_max_managed_devices_and_rejects_control_chars(
+        harness.control(),
+        &harness.backend,
+        &harness.fleet,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn daemon_enforces_max_managed_devices_and_rejects_control_chars() {
+    let harness = DaemonHarness::new(16 * GIB);
+    scenario_enforces_max_managed_devices_and_rejects_control_chars(
+        harness.client(),
+        &harness.backend,
+        &harness.fleet,
+    )
+    .await;
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn in_process_clone_that_would_exceed_device_cap_mid_flight_is_rejected_and_terminated() {
+    let harness = InProcessHarness::new(16 * GIB);
+    scenario_clone_that_would_exceed_device_cap_mid_flight_is_rejected_and_terminated(
+        harness.control(),
+        &harness.backend,
+        &harness.fleet,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn daemon_clone_that_would_exceed_device_cap_mid_flight_is_rejected_and_terminated() {
+    let harness = DaemonHarness::new(16 * GIB);
+    scenario_clone_that_would_exceed_device_cap_mid_flight_is_rejected_and_terminated(
+        harness.client(),
+        &harness.backend,
+        &harness.fleet,
+    )
+    .await;
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn in_process_largest_possible_inventory_is_listed_in_full() {
+    let harness = InProcessHarness::new(16 * GIB);
+    scenario_largest_possible_inventory_is_listed_in_full(
+        harness.control(),
+        &harness.backend,
+        &harness.fleet,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn daemon_largest_possible_inventory_is_listed_in_full() {
+    let harness = DaemonHarness::new(16 * GIB);
+    scenario_largest_possible_inventory_is_listed_in_full(
+        harness.client(),
+        &harness.backend,
+        &harness.fleet,
+    )
+    .await;
+    harness.shutdown().await;
+}
+
+/// Delegates to [`FakeDeviceBackend`] but answers one snapshot call successfully after the fake
+/// has refused it, standing in for a real adapter whose retired device instance still responds.
+struct StaleSnapshotBackend {
+    inner: FakeDeviceBackend,
+    answer_one_stale_snapshot: AtomicBool,
+}
+
+#[async_trait]
+impl DeviceBackend for StaleSnapshotBackend {
+    async fn discover(&self) -> Result<Vec<DiscoveredDevice>, PodraError> {
+        self.inner.discover().await
+    }
+
+    async fn spawn_clone(&self, spec: CloneSpec) -> Result<SpawnedDevice, PodraError> {
+        self.inner.spawn_clone(spec).await
+    }
+
+    async fn terminate(&self, handle: &DeviceHandle) -> Result<(), PodraError> {
+        self.inner.terminate(handle).await
+    }
+
+    async fn snapshot(
+        &self,
+        handle: &DeviceHandle,
+        op: SnapshotOp,
+    ) -> Result<SnapshotInfo, PodraError> {
+        match self.inner.snapshot(handle, op).await {
+            Err(PodraError::DeviceNotFound { .. })
+                if self.answer_one_stale_snapshot.swap(false, Ordering::SeqCst) =>
+            {
+                Ok(SnapshotInfo {
+                    device_id: handle.id.clone(),
+                    active_snapshot: Some("stale_from_a".to_owned()),
+                    snapshots: vec!["stale_from_a".to_owned()],
+                })
+            }
+            other => other,
+        }
+    }
+
+    async fn exec(
+        &self,
+        handle: &DeviceHandle,
+        op: DeviceOp,
+    ) -> Result<DeviceOpResult, PodraError> {
+        self.inner.exec(handle, op).await
+    }
+
+    async fn health_recover(&self, handle: &DeviceHandle) -> Result<HealthState, PodraError> {
+        self.inner.health_recover(handle).await
+    }
+}
+
+fn build_stale_snapshot_fleet() -> (Arc<StaleSnapshotBackend>, Arc<Fleet<StaleSnapshotBackend>>) {
+    let config = default_test_config();
+    let memory_probe = FakeMemoryProbe::new(16 * GIB);
+    let inner = FakeDeviceBackend::new();
+    inner.link_memory_probe(memory_probe.clone(), config.clone_ram_estimate_bytes);
+    let backend = Arc::new(StaleSnapshotBackend {
+        inner,
+        answer_one_stale_snapshot: AtomicBool::new(true),
+    });
+    let fleet = Arc::new(Fleet::with_memory_probe(
+        Arc::clone(&backend),
+        config,
+        Arc::new(memory_probe),
+    ));
+    (backend, fleet)
+}
+
+async fn scenario_stale_backend_snapshot_result_cannot_overwrite_a_reconnected_device(
+    control: Arc<dyn FleetControl>,
+    backend: &StaleSnapshotBackend,
+    server_fleet: &Fleet<StaleSnapshotBackend>,
+) {
+    // The backend contract lets an adapter report success for an operation it started against a
+    // device that has since been replaced. Fleet must still keep that result away from the
+    // replacement it now tracks under the same DeviceId.
+    let dev_id = DeviceId::new("emu-reconnect");
+    backend
+        .inner
+        .add_discovered_device(emulator_device(&["initial"]));
+    let lease_a = control
+        .bind_agent(AgentIdentity::new("agent-a"), &dev_id)
+        .await
+        .expect("bind A failed");
+
+    // A's snapshot is in flight when the device disconnects and reconnects.
+    let snap_gate = backend.inner.arm_snapshot_gate();
+    let snapshotting = Arc::clone(&control);
+    let lease_a_id = lease_a.id.clone();
+    let snap_task_a = tokio::spawn(async move {
+        snapshotting
+            .snapshot(
+                Target::Lease(lease_a_id),
+                SnapshotOp::Save {
+                    name: "stale_from_a".to_owned(),
+                },
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), snap_gate.wait_entered())
+        .await
+        .expect("snapshot A did not enter backend");
+    assert!(backend.inner.remove_discovered_device(&dev_id));
+    server_fleet
+        .refresh_devices()
+        .await
+        .expect("refresh remove failed");
+    backend
+        .inner
+        .add_discovered_device(emulator_device(&["fresh_after_reconnect"]));
+    server_fleet
+        .refresh_devices()
+        .await
+        .expect("refresh re-add failed");
+    snap_gate.release();
+
+    let stale = snap_task_a
+        .await
+        .expect("snap A panicked")
+        .expect("the backend reports the stale snapshot as saved");
+    assert_eq!(stale.snapshots, vec!["stale_from_a".to_owned()]);
+
+    let listed = control.list_devices().await.expect("list_devices failed");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(
+        listed[0].snapshots,
+        vec!["fresh_after_reconnect".to_owned()],
+        "a result from the previous device generation must not overwrite the reconnected record"
+    );
+}
+
+#[tokio::test]
+async fn in_process_stale_backend_snapshot_result_cannot_overwrite_a_reconnected_device() {
+    let (backend, fleet) = build_stale_snapshot_fleet();
+    scenario_stale_backend_snapshot_result_cannot_overwrite_a_reconnected_device(
+        Arc::clone(&fleet) as Arc<dyn FleetControl>,
+        &backend,
+        &fleet,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn daemon_stale_backend_snapshot_result_cannot_overwrite_a_reconnected_device() {
+    let (backend, fleet) = build_stale_snapshot_fleet();
+    let temp_dir = tempfile::tempdir().expect("failed to create tempdir");
+    let socket_path = temp_dir.path().join("daemon.sock");
+    let server = DaemonServer::bind(
+        socket_path.clone(),
+        Arc::clone(&fleet) as Arc<dyn FleetControl>,
+    )
+    .expect("DaemonServer::bind failed")
+    .spawn();
+
+    scenario_stale_backend_snapshot_result_cannot_overwrite_a_reconnected_device(
+        Arc::new(DaemonClient::new(socket_path)),
+        &backend,
+        &fleet,
+    )
+    .await;
+    server.shutdown().await.expect("daemon shutdown failed");
+}
+
+async fn scenario_recovery_retry_does_not_reach_a_replaced_device(
+    control: Arc<dyn FleetControl>,
+    backend: &FakeDeviceBackend,
+    server_fleet: &Fleet<FakeDeviceBackend>,
+) {
+    // A backend binds each call to the device instance that answers when the call starts. The
+    // call that fails here was bound to the old instance, so Fleet must not recover or retry on
+    // behalf of it once a different instance has taken over the same DeviceId.
+    let dev_id = DeviceId::new("emu-reconnect");
+    backend.add_discovered_device(emulator_device(&["initial"]));
+    server_fleet
+        .refresh_devices()
+        .await
+        .expect("refresh_devices failed");
+    backend.fail_next_exec(PodraError::DeviceOffline {
+        device_id: dev_id.clone(),
+        message: "adb transport offline".to_owned(),
+    });
+    let exec_gate = backend.arm_exec_gate();
+
+    let executing = Arc::clone(&control);
+    let exec_dev = dev_id.clone();
+    let exec_task = tokio::spawn(async move {
+        executing
+            .exec(Target::Human(exec_dev), DeviceOp::UiTree)
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), exec_gate.wait_entered())
+        .await
+        .expect("exec did not enter the backend");
+
+    // The device disconnects and another instance reconnects while the call is in flight.
+    assert!(backend.remove_discovered_device(&dev_id));
+    server_fleet
+        .refresh_devices()
+        .await
+        .expect("refresh remove failed");
+    backend.add_discovered_device(emulator_device(&["fresh"]));
+    server_fleet
+        .refresh_devices()
+        .await
+        .expect("refresh re-add failed");
+    exec_gate.release();
+
+    let err = exec_task
+        .await
+        .expect("exec panicked")
+        .expect_err("an operation whose device was replaced must not be retried");
+    assert_eq!(err, PodraError::DeviceNotFound { device_id: dev_id });
+    assert!(
+        backend.health_recover_calls().is_empty(),
+        "a stale operation must not trigger recovery: {:?}",
+        backend.health_recover_calls()
+    );
+    assert!(
+        backend.executed_ops().is_empty(),
+        "the retried operation must not reach the replacement: {:?}",
+        backend.executed_ops()
+    );
+}
+
+#[tokio::test]
+async fn in_process_recovery_retry_does_not_reach_a_replaced_device() {
+    let harness = InProcessHarness::new(16 * GIB);
+    scenario_recovery_retry_does_not_reach_a_replaced_device(
+        harness.control(),
+        &harness.backend,
+        &harness.fleet,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn daemon_recovery_retry_does_not_reach_a_replaced_device() {
+    let harness = DaemonHarness::new(16 * GIB);
+    scenario_recovery_retry_does_not_reach_a_replaced_device(
+        harness.client(),
+        &harness.backend,
+        &harness.fleet,
+    )
+    .await;
+    harness.shutdown().await;
 }

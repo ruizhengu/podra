@@ -6,8 +6,13 @@ use tokio::io::BufReader;
 use tokio::net::UnixStream;
 use tokio::sync::broadcast;
 
+use crate::daemon::AuthToken;
 use crate::daemon::protocol::{
-    DaemonRequest, DaemonResponse, DaemonResult, EventStreamFrame, read_frame, write_frame,
+    DaemonRequest, DaemonResponse, DaemonResult, EventStreamFrame, RequestEnvelope, read_frame,
+    write_frame,
+};
+use crate::daemon::trust::{
+    current_euid, validate_socket_file, validate_socket_parent_dir, verify_peer_credentials,
 };
 use crate::error::PodraError;
 use crate::fleet::FleetControl;
@@ -20,10 +25,16 @@ const DEFAULT_CLIENT_EVENT_CAPACITY: usize = 256;
 const SUBSCRIBER_LIVENESS_POLL: Duration = Duration::from_millis(250);
 
 /// Unix-domain-socket [`FleetControl`] adapter talking to [`super::DaemonServer`].
+///
+/// Before it sends anything, the client checks that the socket path is a socket owned by the
+/// current user in a directory no other local user can replace, and that the process at the
+/// other end runs as the same user. A path that fails these checks is refused with
+/// [`PodraError::Transport`] rather than connected to.
 #[derive(Debug, Clone)]
 pub struct DaemonClient {
     socket_path: PathBuf,
     event_channel_capacity: usize,
+    auth_token: Option<AuthToken>,
 }
 
 impl DaemonClient {
@@ -32,6 +43,7 @@ impl DaemonClient {
         Self {
             socket_path,
             event_channel_capacity: DEFAULT_CLIENT_EVENT_CAPACITY,
+            auth_token: None,
         }
     }
 
@@ -42,19 +54,44 @@ impl DaemonClient {
     }
 
     #[must_use]
+    pub fn with_auth_token(mut self, token: impl Into<AuthToken>) -> Self {
+        self.auth_token = Some(token.into());
+        self
+    }
+
+    #[must_use]
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
     }
 
     async fn connect(&self) -> Result<UnixStream, PodraError> {
-        UnixStream::connect(&self.socket_path)
+        let expected_uid = current_euid();
+        validate_socket_parent_dir(&self.socket_path, expected_uid)?;
+
+        let meta =
+            std::fs::symlink_metadata(&self.socket_path).map_err(|err| PodraError::Transport {
+                message: format!(
+                    "failed to stat daemon socket {}: {err}",
+                    self.socket_path.display()
+                ),
+            })?;
+        validate_socket_file(&meta, &self.socket_path, expected_uid)?;
+
+        let stream = UnixStream::connect(&self.socket_path)
             .await
             .map_err(|err| PodraError::Transport {
                 message: format!(
                     "failed to connect to daemon socket {}: {err}",
                     self.socket_path.display()
                 ),
-            })
+            })?;
+
+        verify_peer_credentials(&stream, expected_uid)?;
+        Ok(stream)
+    }
+
+    fn envelope(&self, request: DaemonRequest) -> RequestEnvelope {
+        RequestEnvelope::new(request, self.auth_token.clone())
     }
 
     async fn rpc(&self, request: DaemonRequest) -> Result<DaemonResult, PodraError> {
@@ -62,7 +99,7 @@ impl DaemonClient {
         let (read_half, mut write_half) = stream.into_split();
         let mut reader = BufReader::new(read_half);
 
-        write_frame(&mut write_half, &request).await?;
+        write_frame(&mut write_half, &self.envelope(request)).await?;
 
         let response = read_frame::<_, DaemonResponse>(&mut reader)
             .await?
@@ -202,7 +239,7 @@ impl FleetControl for DaemonClient {
         let (read_half, mut write_half) = stream.into_split();
         let mut reader = BufReader::new(read_half);
 
-        write_frame(&mut write_half, &DaemonRequest::Subscribe).await?;
+        write_frame(&mut write_half, &self.envelope(DaemonRequest::Subscribe)).await?;
 
         let response = read_frame::<_, DaemonResponse>(&mut reader)
             .await?

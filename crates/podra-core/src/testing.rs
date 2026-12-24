@@ -114,6 +114,7 @@ impl Default for BackendGate {
 
 #[derive(Debug, Clone)]
 struct FakeDeviceRecord {
+    instance_id: u64,
     handle: DeviceHandle,
     name: String,
     api_level: Option<u32>,
@@ -126,9 +127,11 @@ struct FakeDeviceRecord {
 struct FakeBackendState {
     devices: HashMap<DeviceId, FakeDeviceRecord>,
     terminated: Vec<DeviceId>,
+    terminate_attempts: u32,
     executed_ops: Vec<(DeviceId, DeviceOp)>,
     health_recover_calls: Vec<DeviceId>,
     next_clone_seq: u64,
+    next_instance_id: u64,
     spawn_delay: Option<Duration>,
     exec_delay: Option<Duration>,
     terminate_delay: Option<Duration>,
@@ -139,9 +142,22 @@ struct FakeBackendState {
     fail_next_spawn: Option<PodraError>,
     fail_next_exec: VecDeque<PodraError>,
     fail_next_snapshot: VecDeque<PodraError>,
-    fail_next_terminate: Option<PodraError>,
+    fail_next_terminate: VecDeque<PodraError>,
     health_recover_result: Option<Result<HealthState, PodraError>>,
     memory_probe: Option<(FakeMemoryProbe, u64)>,
+}
+
+impl FakeBackendState {
+    /// A fresh identity for the device that is about to be registered.
+    fn mint_instance_id(&mut self) -> u64 {
+        self.next_instance_id = self.next_instance_id.saturating_add(1);
+        self.next_instance_id
+    }
+
+    /// The identity of the device currently registered under `id`.
+    fn instance_of(&self, id: &DeviceId) -> Option<u64> {
+        self.devices.get(id).map(|rec| rec.instance_id)
+    }
 }
 
 /// Deterministic in-memory [`DeviceBackend`] adapter for integration tests across
@@ -180,9 +196,11 @@ impl FakeDeviceBackend {
             grpc_port: None,
         };
         let mut state = self.lock_state();
+        let instance_id = state.mint_instance_id();
         state.devices.insert(
             id,
             FakeDeviceRecord {
+                instance_id,
                 handle: handle.clone(),
                 name: name.into(),
                 api_level,
@@ -199,9 +217,11 @@ impl FakeDeviceBackend {
         let handle = device.handle;
         let id = handle.id.clone();
         let mut state = self.lock_state();
+        let instance_id = state.mint_instance_id();
         state.devices.insert(
             id,
             FakeDeviceRecord {
+                instance_id,
                 handle: handle.clone(),
                 name: device.name,
                 api_level: device.api_level,
@@ -281,8 +301,18 @@ impl FakeDeviceBackend {
         self.lock_state().fail_next_snapshot.push_back(err);
     }
 
+    /// Makes the next `terminate` backend call fail with `err`.
     pub fn fail_next_terminate(&self, err: PodraError) {
-        self.lock_state().fail_next_terminate = Some(err);
+        self.lock_state().fail_next_terminate.push_back(err);
+    }
+
+    /// Makes the next `count` `terminate` backend calls fail with `err`, so tests can hold a
+    /// teardown failure across every retry of a compensating release.
+    pub fn fail_next_terminates(&self, count: usize, err: PodraError) {
+        let mut state = self.lock_state();
+        state
+            .fail_next_terminate
+            .extend(std::iter::repeat_n(err, count));
     }
 
     pub fn set_health_recover_result(&self, result: Option<Result<HealthState, PodraError>>) {
@@ -292,6 +322,12 @@ impl FakeDeviceBackend {
     #[must_use]
     pub fn terminated_devices(&self) -> Vec<DeviceId> {
         self.lock_state().terminated.clone()
+    }
+
+    /// Number of `terminate` backend calls that reached the fake, whether they succeeded or failed.
+    #[must_use]
+    pub fn terminate_attempts(&self) -> u32 {
+        self.lock_state().terminate_attempts
     }
 
     #[must_use]
@@ -365,7 +401,9 @@ impl DeviceBackend for FakeDeviceBackend {
             grpc_port: Some(spec.grpc_port),
         };
 
+        let instance_id = state.mint_instance_id();
         let record = FakeDeviceRecord {
+            instance_id,
             handle: handle.clone(),
             name: name.clone(),
             api_level,
@@ -388,9 +426,14 @@ impl DeviceBackend for FakeDeviceBackend {
     }
 
     async fn terminate(&self, handle: &DeviceHandle) -> Result<(), PodraError> {
-        let (delay, gate) = {
+        let (delay, gate, expected_instance) = {
             let mut state = self.lock_state();
-            (state.terminate_delay, state.terminate_gates.pop_front())
+            let instance_id = state.instance_of(&handle.id);
+            (
+                state.terminate_delay,
+                state.terminate_gates.pop_front(),
+                instance_id,
+            )
         };
         if let Some(gate) = gate {
             gate.mark_entered();
@@ -401,7 +444,8 @@ impl DeviceBackend for FakeDeviceBackend {
         }
 
         let mut state = self.lock_state();
-        if let Some(err) = state.fail_next_terminate.take() {
+        state.terminate_attempts = state.terminate_attempts.saturating_add(1);
+        if let Some(err) = state.fail_next_terminate.pop_front() {
             return Err(err);
         }
         if handle.kind == DeviceKind::AndroidUsb {
@@ -409,7 +453,9 @@ impl DeviceBackend for FakeDeviceBackend {
                 operation: "terminate".to_owned(),
             });
         }
-        if state.devices.remove(&handle.id).is_some() {
+        let matches_instance =
+            expected_instance.is_some() && state.instance_of(&handle.id) == expected_instance;
+        if matches_instance && state.devices.remove(&handle.id).is_some() {
             state.terminated.push(handle.id.clone());
             if let Some((probe, bytes)) = &state.memory_probe {
                 probe.add_bytes(*bytes);
@@ -433,7 +479,11 @@ impl DeviceBackend for FakeDeviceBackend {
             });
         }
 
-        let gate = self.lock_state().snapshot_gates.pop_front();
+        let (gate, expected_instance) = {
+            let mut state = self.lock_state();
+            let instance_id = state.instance_of(&handle.id);
+            (state.snapshot_gates.pop_front(), instance_id)
+        };
         if let Some(gate) = gate {
             gate.mark_entered();
             gate.wait_released().await;
@@ -446,6 +496,7 @@ impl DeviceBackend for FakeDeviceBackend {
         let rec = state
             .devices
             .get_mut(&handle.id)
+            .filter(|rec| Some(rec.instance_id) == expected_instance)
             .ok_or_else(|| PodraError::DeviceNotFound {
                 device_id: handle.id.clone(),
             })?;
@@ -476,9 +527,10 @@ impl DeviceBackend for FakeDeviceBackend {
         handle: &DeviceHandle,
         op: DeviceOp,
     ) -> Result<DeviceOpResult, PodraError> {
-        let (delay, gate) = {
+        let (delay, gate, expected_instance) = {
             let mut state = self.lock_state();
-            (state.exec_delay, state.exec_gates.pop_front())
+            let instance_id = state.instance_of(&handle.id);
+            (state.exec_delay, state.exec_gates.pop_front(), instance_id)
         };
         if let Some(gate) = gate {
             gate.mark_entered();
@@ -492,7 +544,7 @@ impl DeviceBackend for FakeDeviceBackend {
         if let Some(err) = state.fail_next_exec.pop_front() {
             return Err(err);
         }
-        if !state.devices.contains_key(&handle.id) {
+        if state.instance_of(&handle.id) != expected_instance || expected_instance.is_none() {
             return Err(PodraError::DeviceNotFound {
                 device_id: handle.id.clone(),
             });

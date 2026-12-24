@@ -2,6 +2,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+use super::AuthToken;
 use crate::error::PodraError;
 use crate::types::{
     AcquireRequest, AgentIdentity, DeviceId, DeviceOp, DeviceOpResult, DeviceSnapshot, FleetEvent,
@@ -10,6 +11,26 @@ use crate::types::{
 
 /// Maximum allowed single JSON-RPC frame size (16 MiB).
 pub(super) const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+/// A [`DaemonRequest`] together with the caller's optional authentication token.
+///
+/// Flattening keeps unauthenticated JSON frames identical to what a client without a token sends.
+#[derive(Serialize, Deserialize)]
+pub(super) struct RequestEnvelope {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) auth_token: Option<AuthToken>,
+    #[serde(flatten)]
+    pub(super) request: DaemonRequest,
+}
+
+impl RequestEnvelope {
+    pub(super) fn new(request: DaemonRequest, auth_token: Option<AuthToken>) -> Self {
+        Self {
+            auth_token,
+            request,
+        }
+    }
+}
 
 /// Newline-delimited JSON-RPC request sent by [`super::DaemonClient`] to [`super::DaemonServer`].
 #[derive(Debug, Clone, Serialize, Deserialize)]

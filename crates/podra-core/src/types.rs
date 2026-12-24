@@ -14,10 +14,22 @@ pub const MAX_AGENT_SESSION_ID_BYTES: usize = 256;
 pub const MAX_AGENT_WORKTREE_BYTES: usize = 4096;
 /// Maximum allowed byte length for device spec and snapshot name metadata fields.
 pub const MAX_METADATA_FIELD_BYTES: usize = 256;
-/// Maximum number of tracked snapshots per device so inventory responses stay well within frame limits.
+/// Maximum number of tracked snapshots per device so inventory responses stay well within frame
+/// limits. Together with [`MAX_MANAGED_DEVICES`] it bounds the size of `list_devices`: changing
+/// either value requires re-checking that a full inventory of largest possible devices still fits
+/// in one daemon frame.
 pub const MAX_SNAPSHOTS_PER_DEVICE: usize = 256;
+/// Maximum number of devices `Fleet` tracks at once.
+///
+/// Every stored string is length-capped and free of control characters, so the largest device
+/// record `Fleet` can hold encodes to about 139 KiB of JSON and a full inventory to about
+/// 13.0 MiB, 82% of the daemon's 16 MiB frame limit. Discovery beyond this cap is ignored with a
+/// warning, and acquiring another clone fails with `PodraError::DeviceCapacityReached`.
+pub const MAX_MANAGED_DEVICES: usize = 96;
 
-fn validate_field_len(field: &str, value: &str, max_bytes: usize) -> Result<(), PodraError> {
+/// Rejects values beyond `max_bytes` or containing control characters, which JSON would expand
+/// to six bytes each; every other byte costs at most two.
+fn validate_metadata_field(field: &str, value: &str, max_bytes: usize) -> Result<(), PodraError> {
     if value.len() > max_bytes {
         return Err(PodraError::InvalidInput {
             message: format!(
@@ -25,6 +37,36 @@ fn validate_field_len(field: &str, value: &str, max_bytes: usize) -> Result<(), 
                 value.len()
             ),
         });
+    }
+    if value.chars().any(char::is_control) {
+        return Err(PodraError::InvalidInput {
+            message: format!("{field} must not contain control characters"),
+        });
+    }
+    Ok(())
+}
+
+/// Validates backend-supplied device metadata so a stored record stays small enough for the
+/// bounded inventory invariant to hold.
+pub(crate) fn validate_device_metadata(
+    id: &DeviceId,
+    name: &str,
+    serial: &str,
+    snapshots: &[String],
+) -> Result<(), PodraError> {
+    validate_metadata_field("device.id", id.as_str(), MAX_METADATA_FIELD_BYTES)?;
+    validate_metadata_field("device.name", name, MAX_METADATA_FIELD_BYTES)?;
+    validate_metadata_field("device.serial", serial, MAX_METADATA_FIELD_BYTES)?;
+    if snapshots.len() > MAX_SNAPSHOTS_PER_DEVICE {
+        return Err(PodraError::InvalidInput {
+            message: format!(
+                "device {id} reported {} snapshots, exceeding maximum {MAX_SNAPSHOTS_PER_DEVICE}",
+                snapshots.len()
+            ),
+        });
+    }
+    for snap in snapshots {
+        validate_metadata_field("snapshot.name", snap, MAX_METADATA_FIELD_BYTES)?;
     }
     Ok(())
 }
@@ -151,12 +193,12 @@ impl AgentIdentity {
     /// Validates metadata byte limits and returns a normalized copy with trimmed fields
     /// and a non-empty fallback name.
     pub fn validate_and_normalize(&self) -> Result<Self, PodraError> {
-        validate_field_len("agent.name", &self.name, MAX_AGENT_NAME_BYTES)?;
+        validate_metadata_field("agent.name", &self.name, MAX_AGENT_NAME_BYTES)?;
         if let Some(ref session_id) = self.session_id {
-            validate_field_len("agent.session_id", session_id, MAX_AGENT_SESSION_ID_BYTES)?;
+            validate_metadata_field("agent.session_id", session_id, MAX_AGENT_SESSION_ID_BYTES)?;
         }
         if let Some(ref worktree) = self.worktree {
-            validate_field_len("agent.worktree", worktree, MAX_AGENT_WORKTREE_BYTES)?;
+            validate_metadata_field("agent.worktree", worktree, MAX_AGENT_WORKTREE_BYTES)?;
         }
         Ok(self.normalized())
     }
@@ -216,6 +258,33 @@ pub enum DeviceState {
     },
 }
 
+impl DeviceState {
+    /// The lease this device is held under: the agent's own while it is bound, or the agent's
+    /// lease that a human takeover has paused.
+    #[must_use]
+    pub fn lease_id(&self) -> Option<&LeaseId> {
+        match self {
+            Self::Idle => None,
+            Self::AgentBound { lease_id, .. }
+            | Self::HumanTakeover {
+                paused_lease_id: lease_id,
+                ..
+            } => Some(lease_id),
+        }
+    }
+
+    pub(crate) fn lease_id_mut(&mut self) -> Option<&mut LeaseId> {
+        match self {
+            Self::Idle => None,
+            Self::AgentBound { lease_id, .. }
+            | Self::HumanTakeover {
+                paused_lease_id: lease_id,
+                ..
+            } => Some(lease_id),
+        }
+    }
+}
+
 /// Point-in-time read model of a device in the fleet.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceSnapshot {
@@ -261,10 +330,10 @@ impl DeviceSpec {
     /// Validates string field lengths on the requested specification.
     pub fn validate(&self) -> Result<(), PodraError> {
         if let Some(ref avd_name) = self.avd_name {
-            validate_field_len("spec.avd_name", avd_name, MAX_METADATA_FIELD_BYTES)?;
+            validate_metadata_field("spec.avd_name", avd_name, MAX_METADATA_FIELD_BYTES)?;
         }
         if let Some(ref snapshot_name) = self.snapshot_name {
-            validate_field_len(
+            validate_metadata_field(
                 "spec.snapshot_name",
                 snapshot_name,
                 MAX_METADATA_FIELD_BYTES,
@@ -334,7 +403,7 @@ impl SnapshotOp {
     pub fn validate(&self) -> Result<(), PodraError> {
         match self {
             Self::Save { name } | Self::Restore { name } => {
-                validate_field_len("snapshot.name", name, MAX_METADATA_FIELD_BYTES)
+                validate_metadata_field("snapshot.name", name, MAX_METADATA_FIELD_BYTES)
             }
             Self::List => Ok(()),
         }

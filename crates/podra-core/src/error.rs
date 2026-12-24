@@ -42,6 +42,9 @@ pub enum PodraError {
     #[error("no free emulator ports available in configured range")]
     NoAvailablePorts,
 
+    #[error("fleet is already managing its maximum of {max_devices} devices")]
+    DeviceCapacityReached { max_devices: usize },
+
     #[error("operation not supported on physical device: {operation}")]
     UnsupportedOnPhysicalDevice { operation: String },
 
@@ -68,6 +71,12 @@ pub enum PodraError {
 
     #[error("protocol error: {message}")]
     Protocol { message: String },
+
+    #[error("unauthorized: {message}")]
+    Unauthorized { message: String },
+
+    #[error("forbidden: {message}")]
+    Forbidden { message: String },
 }
 
 impl PodraError {
