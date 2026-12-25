@@ -3686,10 +3686,13 @@ name = "podra-app"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "dirs",
  "gpui",
  "gpui_platform",
  "libc",
  "podra-core",
+ "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
  "uuid",

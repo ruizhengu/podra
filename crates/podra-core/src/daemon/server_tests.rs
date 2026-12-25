@@ -29,6 +29,12 @@ const RETRY_INTERVAL: Duration = Duration::from_millis(100);
 trait DelegatingFleetControl: Send + Sync {
     fn inner(&self) -> &dyn FleetControl;
 
+    async fn spawn_idle_device(&self, spec: DeviceSpec) -> Result<DeviceSnapshot, PodraError> {
+        self.inner().spawn_idle_device(spec).await
+    }
+    async fn stop_idle_device(&self, device_id: &DeviceId) -> Result<(), PodraError> {
+        self.inner().stop_idle_device(device_id).await
+    }
     async fn list_devices(&self) -> Result<Vec<DeviceSnapshot>, PodraError> {
         self.inner().list_devices().await
     }
@@ -79,6 +85,12 @@ struct WrappedFleet<T>(T);
 
 #[async_trait]
 impl<T: DelegatingFleetControl> FleetControl for WrappedFleet<T> {
+    async fn spawn_idle_device(&self, spec: DeviceSpec) -> Result<DeviceSnapshot, PodraError> {
+        self.0.spawn_idle_device(spec).await
+    }
+    async fn stop_idle_device(&self, device_id: &DeviceId) -> Result<(), PodraError> {
+        self.0.stop_idle_device(device_id).await
+    }
     async fn list_devices(&self) -> Result<Vec<DeviceSnapshot>, PodraError> {
         self.0.list_devices().await
     }
@@ -130,6 +142,12 @@ static NOOP_FLEET: NoopFleet = NoopFleet;
 
 #[async_trait]
 impl FleetControl for NoopFleet {
+    async fn spawn_idle_device(&self, _spec: DeviceSpec) -> Result<DeviceSnapshot, PodraError> {
+        Err(PodraError::NoAvailableDevice)
+    }
+    async fn stop_idle_device(&self, _device_id: &DeviceId) -> Result<(), PodraError> {
+        Ok(())
+    }
     async fn list_devices(&self) -> Result<Vec<DeviceSnapshot>, PodraError> {
         Ok(Vec::new())
     }

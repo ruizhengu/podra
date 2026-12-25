@@ -241,3 +241,61 @@ fn drain_events(
         store.apply_event(ev);
     }
 }
+
+#[test]
+fn mcp_config_detects_and_enables_clients_idempotently_without_clobbering() {
+    use podra_app::mcp_config::{McpClientKind, detect_mcp_clients, enable_podra_mcp};
+
+    let home = tempfile::tempdir().expect("tempdir");
+    let podra_bin = std::path::Path::new("/usr/local/bin/podra");
+
+    // Pre-populate existing Claude Code and Codex configs to verify preservation.
+    std::fs::write(
+        home.path().join(".claude.json"),
+        r#"{"theme":"dark","mcpServers":{"other":{"command":"other-mcp","args":[]}}}"#,
+    )
+    .expect("write claude config");
+    std::fs::create_dir_all(home.path().join(".codex")).expect("mkdir codex");
+    std::fs::write(
+        home.path().join(".codex/config.toml"),
+        "model = \"gpt-5\"\n\n[mcp_servers.other]\ncommand = \"other\"\n",
+    )
+    .expect("write codex config");
+
+    let before = detect_mcp_clients(home.path());
+    let claude_before = before
+        .iter()
+        .find(|c| c.kind == McpClientKind::ClaudeCode)
+        .expect("claude status");
+    assert!(claude_before.detected);
+    assert!(!claude_before.enabled);
+
+    for kind in McpClientKind::ALL {
+        let written = enable_podra_mcp(kind, home.path(), podra_bin).expect("enable mcp");
+        assert!(written.is_file());
+        // Calling a second time must remain idempotent.
+        enable_podra_mcp(kind, home.path(), podra_bin).expect("enable mcp idempotent");
+    }
+
+    let after = detect_mcp_clients(home.path());
+    assert!(after.iter().all(|c| c.detected && c.enabled));
+
+    // Verify existing Claude settings & sibling MCP servers were preserved.
+    let claude_json: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(home.path().join(".claude.json")).expect("read claude"),
+    )
+    .expect("parse claude");
+    assert_eq!(claude_json["theme"], "dark");
+    assert_eq!(claude_json["mcpServers"]["other"]["command"], "other-mcp");
+    assert_eq!(
+        claude_json["mcpServers"]["podra"]["command"],
+        "/usr/local/bin/podra"
+    );
+
+    // Verify Codex TOML preserved existing settings and only wrote one `[mcp_servers.podra]` block.
+    let codex_toml =
+        std::fs::read_to_string(home.path().join(".codex/config.toml")).expect("read codex");
+    assert!(codex_toml.contains("model = \"gpt-5\""));
+    assert!(codex_toml.contains("[mcp_servers.other]"));
+    assert_eq!(codex_toml.matches("[mcp_servers.podra]").count(), 1);
+}

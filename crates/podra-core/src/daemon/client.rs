@@ -18,8 +18,8 @@ use crate::daemon::trust::{
 use crate::error::PodraError;
 use crate::fleet::FleetControl;
 use crate::types::{
-    AcquireRequest, AgentIdentity, DeviceId, DeviceOp, DeviceOpResult, DeviceSnapshot, FleetEvent,
-    Lease, LeaseId, ResumeMode, SnapshotInfo, SnapshotOp, TakeoverTicket, Target,
+    AcquireRequest, AgentIdentity, DeviceId, DeviceOp, DeviceOpResult, DeviceSnapshot, DeviceSpec,
+    FleetEvent, Lease, LeaseId, ResumeMode, SnapshotInfo, SnapshotOp, TakeoverTicket, Target,
 };
 
 const DEFAULT_CLIENT_EVENT_CAPACITY: usize = 256;
@@ -128,6 +128,20 @@ impl DaemonClient {
     /// detached `daemon --socket <path>` background process and waits for readiness.
     pub async fn connect_or_spawn_default(socket_path: PathBuf) -> Result<Self, PodraError> {
         Self::connect_or_spawn(socket_path, spawn_detached_daemon).await
+    }
+
+    /// Connects to an existing daemon at `socket_path`, or spawns `program daemon --socket <path>`
+    /// detached in its own process session and waits for readiness.
+    ///
+    /// Used by `podra-app` to launch the sibling `podra` CLI binary as the background daemon.
+    pub async fn connect_or_spawn_binary(
+        socket_path: PathBuf,
+        program: PathBuf,
+    ) -> Result<Self, PodraError> {
+        Self::connect_or_spawn(socket_path, move |sock| {
+            spawn_detached_daemon_binary(&program, sock)
+        })
+        .await
     }
 
     #[must_use]
@@ -243,6 +257,28 @@ impl DaemonClient {
 
 #[async_trait]
 impl FleetControl for DaemonClient {
+    async fn spawn_idle_device(&self, spec: DeviceSpec) -> Result<DeviceSnapshot, PodraError> {
+        self.rpc_expect(
+            "spawn_idle_device",
+            DaemonRequest::SpawnIdleDevice(spec),
+            |res| match res {
+                DaemonResult::Device(device) => Some(device),
+                _ => None,
+            },
+        )
+        .await
+    }
+
+    async fn stop_idle_device(&self, device_id: &DeviceId) -> Result<(), PodraError> {
+        self.rpc_unit(
+            "stop_idle_device",
+            DaemonRequest::StopIdleDevice {
+                device_id: device_id.clone(),
+            },
+        )
+        .await
+    }
+
     async fn list_devices(&self) -> Result<Vec<DeviceSnapshot>, PodraError> {
         self.rpc_expect(
             "list_devices",
@@ -441,8 +477,11 @@ fn spawn_detached_daemon(socket_path: &Path) -> Result<(), PodraError> {
     let exe = std::env::current_exe().map_err(|err| PodraError::Transport {
         message: format!("failed to resolve current executable for daemon auto-spawn: {err}"),
     })?;
+    spawn_detached_daemon_binary(&exe, socket_path)
+}
 
-    let mut cmd = Command::new(&exe);
+fn spawn_detached_daemon_binary(program: &Path, socket_path: &Path) -> Result<(), PodraError> {
+    let mut cmd = Command::new(program);
     cmd.arg("daemon")
         .arg("--socket")
         .arg(socket_path)
@@ -466,7 +505,10 @@ fn spawn_detached_daemon(socket_path: &Path) -> Result<(), PodraError> {
     }
 
     cmd.spawn().map_err(|err| PodraError::Transport {
-        message: format!("failed to spawn detached daemon `{}`: {err}", exe.display()),
+        message: format!(
+            "failed to spawn detached daemon `{}`: {err}",
+            program.display()
+        ),
     })?;
     Ok(())
 }

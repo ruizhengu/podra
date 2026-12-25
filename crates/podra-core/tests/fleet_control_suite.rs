@@ -3242,6 +3242,17 @@ struct QueueObservingFleet {
 
 #[async_trait]
 impl FleetControl for QueueObservingFleet {
+    async fn spawn_idle_device(
+        &self,
+        spec: DeviceSpec,
+    ) -> Result<podra_core::DeviceSnapshot, PodraError> {
+        self.inner.spawn_idle_device(spec).await
+    }
+
+    async fn stop_idle_device(&self, device_id: &DeviceId) -> Result<(), PodraError> {
+        self.inner.stop_idle_device(device_id).await
+    }
+
     async fn list_devices(&self) -> Result<Vec<podra_core::DeviceSnapshot>, PodraError> {
         self.inner.list_devices().await
     }
@@ -4942,4 +4953,67 @@ async fn in_process_cancelled_acquire_terminates_spawned_clone_before_releasing_
         .expect("third device listed");
     assert_eq!(third_snap.console_port, Some(5554));
     assert_eq!(third_snap.grpc_port, Some(8554));
+}
+
+async fn scenario_spawn_idle_device_persists_across_agent_release_until_stopped(
+    control: Arc<dyn FleetControl>,
+) {
+    let dev = control
+        .spawn_idle_device(DeviceSpec {
+            kind: Some(DeviceKind::AndroidEmulator),
+            ..DeviceSpec::default()
+        })
+        .await
+        .expect("spawn_idle_device");
+    assert!(!dev.ephemeral);
+    assert!(matches!(dev.state, DeviceState::Idle));
+    assert_eq!(dev.console_port, Some(5554));
+
+    // Agent binds the idle device; stopping while leased must be rejected.
+    let lease = control
+        .bind_agent(AgentIdentity::new("claude"), &dev.id)
+        .await
+        .expect("bind_agent");
+    let stop_leased = control
+        .stop_idle_device(&dev.id)
+        .await
+        .expect_err("stop_idle_device must reject while leased");
+    assert!(matches!(
+        stop_leased,
+        PodraError::DeviceAlreadyLeased { .. }
+    ));
+
+    // When the agent releases, the user-spawned device stays on the wall as Idle.
+    control.release(&lease.id).await.expect("release");
+    let listed = control.list_devices().await.expect("list_devices");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, dev.id);
+    assert!(matches!(listed[0].state, DeviceState::Idle));
+
+    // Explicit stop_idle_device tears it down and frees its ports.
+    control
+        .stop_idle_device(&dev.id)
+        .await
+        .expect("stop_idle_device");
+    assert!(control.list_devices().await.expect("list empty").is_empty());
+
+    // Re-spawning reuses reclaimed port 5554.
+    let second = control
+        .spawn_idle_device(DeviceSpec::default())
+        .await
+        .expect("second spawn_idle_device");
+    assert_eq!(second.console_port, Some(5554));
+}
+
+#[tokio::test]
+async fn in_process_spawn_idle_device_persists_across_agent_release_until_stopped() {
+    let harness = InProcessHarness::new(16 * GIB);
+    scenario_spawn_idle_device_persists_across_agent_release_until_stopped(harness.control()).await;
+}
+
+#[tokio::test]
+async fn daemon_spawn_idle_device_persists_across_agent_release_until_stopped() {
+    let harness = DaemonHarness::new(16 * GIB);
+    scenario_spawn_idle_device_persists_across_agent_release_until_stopped(harness.client()).await;
+    harness.shutdown().await;
 }
