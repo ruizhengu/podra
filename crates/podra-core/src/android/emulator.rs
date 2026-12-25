@@ -13,12 +13,15 @@ use crate::android::adb::{
 };
 use crate::android::runner::{CommandRunner, CommandSpec, SystemCommandRunner};
 use crate::backend::{
-    CloneSpec, DeviceBackend, DeviceHandle, DiscoveredDevice, HealthState, SpawnedDevice,
+    CloneSpec, DeviceBackend, DeviceHandle, DeviceInstanceId, DiscoveredDevice, HealthState,
+    SpawnedDevice,
 };
+use crate::config::default_podra_dir;
 use crate::error::PodraError;
 use crate::types::{
     DeviceId, DeviceKind, DeviceOp, DeviceOpResult, SnapshotInfo, SnapshotOp, now_epoch_ms,
 };
+use uuid::Uuid;
 
 const DEFAULT_AVD_NAME: &str = "Podra_Pixel_9_API_35";
 const TERMINATE_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -38,9 +41,7 @@ pub struct AndroidEmulatorConfig {
 
 impl Default for AndroidEmulatorConfig {
     fn default() -> Self {
-        let podra_dir = dirs::home_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join(".podra");
+        let podra_dir = default_podra_dir();
         let sdk_root = podra_dir.join("sdk");
         Self {
             emulator_bin: sdk_root.join("emulator").join("emulator"),
@@ -91,6 +92,7 @@ struct CloneLockRecord {
 #[derive(Debug, Clone)]
 struct TrackedClone {
     pid: u32,
+    instance_id: DeviceInstanceId,
     lock_path: PathBuf,
 }
 
@@ -100,6 +102,7 @@ pub struct AndroidEmulatorAdapter {
     config: AndroidEmulatorConfig,
     runner: Arc<dyn CommandRunner>,
     tracked: Mutex<HashMap<DeviceId, TrackedClone>>,
+    discovered_instances: Mutex<HashMap<DeviceId, DeviceInstanceId>>,
 }
 
 impl AndroidEmulatorAdapter {
@@ -109,6 +112,7 @@ impl AndroidEmulatorAdapter {
             config,
             runner: Arc::new(SystemCommandRunner::new()),
             tracked: Mutex::new(HashMap::new()),
+            discovered_instances: Mutex::new(HashMap::new()),
         }
     }
 
@@ -121,17 +125,34 @@ impl AndroidEmulatorAdapter {
             config,
             runner,
             tracked: Mutex::new(HashMap::new()),
+            discovered_instances: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn verify_instance(&self, handle: &DeviceHandle) -> Result<(), PodraError> {
+        if let Some(tracked) = crate::lock_unpoisoned(&self.tracked).get(&handle.id) {
+            if tracked.instance_id != handle.instance_id {
+                return Err(PodraError::DeviceNotFound {
+                    device_id: handle.id.clone(),
+                });
+            }
+            return Ok(());
+        }
+        if let Some(live_id) = crate::lock_unpoisoned(&self.discovered_instances).get(&handle.id)
+            && live_id != &handle.instance_id
+        {
+            return Err(PodraError::DeviceNotFound {
+                device_id: handle.id.clone(),
+            });
+        }
+        Ok(())
     }
 
     /// Discovers per-PID emulator gRPC/JWKS authentication metadata (`pid_<pid>.ini`)
     /// for a tracked emulator clone.
     #[must_use]
     pub fn discover_jwks(&self, device_id: &DeviceId) -> Option<EmulatorGrpcAuth> {
-        let pid = self
-            .tracked
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        let pid = crate::lock_unpoisoned(&self.tracked)
             .get(device_id)
             .map(|t| t.pid)?;
         discover_emulator_jwks(pid, &self.config.jwks_discovery_dirs)
@@ -145,10 +166,7 @@ impl AndroidEmulatorAdapter {
             return Ok(report);
         }
 
-        let live_tracked_pids: Vec<u32> = self
-            .tracked
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        let live_tracked_pids: Vec<u32> = crate::lock_unpoisoned(&self.tracked)
             .values()
             .map(|t| t.pid)
             .collect();
@@ -192,7 +210,7 @@ impl AndroidEmulatorAdapter {
                 continue;
             }
 
-            if self.runner.is_process_alive(record.pid) {
+            if self.runner.is_emulator_process(record.pid) {
                 self.terminate_pid(record.pid).await?;
                 report.terminated_pids.push(record.pid);
             }
@@ -266,9 +284,20 @@ impl DeviceBackend for AndroidEmulatorAdapter {
                 .or(entry.device)
                 .unwrap_or_else(|| entry.serial.clone());
 
+            let instance_id = crate::lock_unpoisoned(&self.tracked)
+                .get(&id)
+                .map(|t| t.instance_id.clone())
+                .unwrap_or_else(|| {
+                    DeviceInstanceId::new(match entry.transport_id {
+                        Some(ref tid) => format!("emu-tid-{tid}"),
+                        None => format!("emu-serial-{}", entry.serial),
+                    })
+                });
+
             devices.push(DiscoveredDevice {
                 handle: DeviceHandle {
                     id,
+                    instance_id,
                     kind: DeviceKind::AndroidEmulator,
                     serial: entry.serial,
                     console_port,
@@ -280,6 +309,13 @@ impl DeviceBackend for AndroidEmulatorAdapter {
             });
         }
         devices.sort_by(|a, b| a.handle.id.cmp(&b.handle.id));
+        {
+            let mut discovered = crate::lock_unpoisoned(&self.discovered_instances);
+            discovered.clear();
+            for dev in &devices {
+                discovered.insert(dev.handle.id.clone(), dev.handle.instance_id.clone());
+            }
+        }
         Ok(devices)
     }
 
@@ -353,15 +389,21 @@ impl DeviceBackend for AndroidEmulatorAdapter {
             });
         }
 
-        self.tracked
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(device_id.clone(), TrackedClone { pid, lock_path });
+        let instance_id = DeviceInstanceId::new(format!("emu-pid-{pid}-{}", Uuid::new_v4()));
+        crate::lock_unpoisoned(&self.tracked).insert(
+            device_id.clone(),
+            TrackedClone {
+                pid,
+                instance_id: instance_id.clone(),
+                lock_path,
+            },
+        );
 
         let snapshots = spec.snapshot_name.into_iter().collect();
         Ok(SpawnedDevice {
             handle: DeviceHandle {
                 id: device_id,
+                instance_id,
                 kind: DeviceKind::AndroidEmulator,
                 serial,
                 console_port: Some(spec.console_port),
@@ -374,14 +416,14 @@ impl DeviceBackend for AndroidEmulatorAdapter {
     }
 
     async fn terminate(&self, handle: &DeviceHandle) -> Result<(), PodraError> {
-        let tracked = self
-            .tracked
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&handle.id);
+        self.verify_instance(handle)?;
+        let tracked = crate::lock_unpoisoned(&self.tracked)
+            .get(&handle.id)
+            .cloned();
 
         if let Some(clone) = tracked {
             self.terminate_pid(clone.pid).await?;
+            crate::lock_unpoisoned(&self.tracked).remove(&handle.id);
             if let Err(err) = fs::remove_file(&clone.lock_path)
                 && err.kind() != std::io::ErrorKind::NotFound
             {
@@ -430,6 +472,7 @@ impl DeviceBackend for AndroidEmulatorAdapter {
         handle: &DeviceHandle,
         op: SnapshotOp,
     ) -> Result<SnapshotInfo, PodraError> {
+        self.verify_instance(handle)?;
         match op {
             SnapshotOp::Save { name } => {
                 let out = run_adb(
@@ -508,14 +551,13 @@ impl DeviceBackend for AndroidEmulatorAdapter {
         handle: &DeviceHandle,
         op: DeviceOp,
     ) -> Result<DeviceOpResult, PodraError> {
+        self.verify_instance(handle)?;
         exec_adb_op(self.runner.as_ref(), &self.config.adb_bin, handle, op, true).await
     }
 
     async fn health_recover(&self, handle: &DeviceHandle) -> Result<HealthState, PodraError> {
-        let tracked_pid = self
-            .tracked
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.verify_instance(handle)?;
+        let tracked_pid = crate::lock_unpoisoned(&self.tracked)
             .get(&handle.id)
             .map(|t| t.pid);
         if let Some(pid) = tracked_pid

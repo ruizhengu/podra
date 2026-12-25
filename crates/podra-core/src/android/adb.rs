@@ -23,9 +23,31 @@ pub(super) struct AdbDeviceEntry {
     pub serial: String,
     pub state: AdbDeviceState,
     pub model: Option<String>,
-    pub product: Option<String>,
     pub device: Option<String>,
     pub transport_id: Option<String>,
+}
+
+/// Safely quotes a single argument for `adb shell` (`/system/bin/sh -c`) when it contains
+/// shell metacharacters or whitespace, preventing command injection and broken deep-link URLs.
+pub(super) fn shell_quote(arg: &str) -> String {
+    if !arg.is_empty()
+        && arg.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'/' | b'@' | b'+')
+        })
+    {
+        return arg.to_owned();
+    }
+    let mut quoted = String::with_capacity(arg.len() + 2);
+    quoted.push('\'');
+    for ch in arg.chars() {
+        if ch == '\'' {
+            quoted.push_str("'\\''");
+        } else {
+            quoted.push(ch);
+        }
+    }
+    quoted.push('\'');
+    quoted
 }
 
 /// Parses `adb devices -l` stdout cleanly, tolerating daemon startup banners, blank lines,
@@ -60,7 +82,6 @@ pub(super) fn parse_adb_devices_l(stdout: &str) -> Vec<AdbDeviceEntry> {
         };
 
         let mut model = None;
-        let mut product = None;
         let mut device = None;
         let mut transport_id = None;
 
@@ -68,7 +89,6 @@ pub(super) fn parse_adb_devices_l(stdout: &str) -> Vec<AdbDeviceEntry> {
             if let Some((key, val)) = token.split_once(':') {
                 match key {
                     "model" => model = Some(val.to_owned()),
-                    "product" => product = Some(val.to_owned()),
                     "device" => device = Some(val.to_owned()),
                     "transport_id" => transport_id = Some(val.to_owned()),
                     _ => {}
@@ -80,7 +100,6 @@ pub(super) fn parse_adb_devices_l(stdout: &str) -> Vec<AdbDeviceEntry> {
             serial: serial.to_owned(),
             state,
             model,
-            product,
             device,
             transport_id,
         });
@@ -160,11 +179,12 @@ pub(super) async fn exec_adb_op(
             })
         }
         DeviceOp::AppClearData { package } => {
+            let quoted_pkg = shell_quote(&package);
             let out = run_adb(
                 runner,
                 adb_bin,
                 Some(&handle.serial),
-                &["shell", "pm", "clear", &package],
+                &["shell", "pm", "clear", &quoted_pkg],
             )
             .await?;
             let stdout = out.stdout_str();
@@ -177,6 +197,7 @@ pub(super) async fn exec_adb_op(
             })
         }
         DeviceOp::OpenDeepLink { uri } => {
+            let quoted_uri = shell_quote(&uri);
             let out = run_adb(
                 runner,
                 adb_bin,
@@ -188,7 +209,7 @@ pub(super) async fn exec_adb_op(
                     "-a",
                     "android.intent.action.VIEW",
                     "-d",
-                    &uri,
+                    &quoted_uri,
                 ],
             )
             .await?;
@@ -322,6 +343,7 @@ async fn exec_set_env(
     }
 
     if let Some(locale) = params.locale {
+        let quoted_locale = shell_quote(&locale);
         run_adb_checked(
             runner,
             adb_bin,
@@ -332,7 +354,7 @@ async fn exec_set_env(
                 "put",
                 "system",
                 "system_locales",
-                &locale,
+                &quoted_locale,
             ],
         )
         .await?;
@@ -396,11 +418,13 @@ async fn exec_set_env(
                 ),
             });
         };
+        let quoted_pkg = shell_quote(pkg);
+        let quoted_perm = shell_quote(perm);
         run_adb_checked(
             runner,
             adb_bin,
             handle,
-            &["shell", "pm", "grant", pkg, perm],
+            &["shell", "pm", "grant", &quoted_pkg, &quoted_perm],
         )
         .await?;
         applied.push(format!("grant={perm_spec}"));
@@ -423,11 +447,12 @@ async fn exec_logs_errors(
 ) -> Result<DeviceOpResult, PodraError> {
     let mut resolved_pid: Option<String> = None;
     if let Some(ref pkg) = package {
+        let quoted_pkg = shell_quote(pkg);
         let pid_out = run_adb(
             runner,
             adb_bin,
             Some(&handle.serial),
-            &["shell", "pidof", "-s", pkg],
+            &["shell", "pidof", "-s", &quoted_pkg],
         )
         .await?;
         if pid_out.success() {

@@ -63,6 +63,9 @@ impl DaemonClient {
     }
 
     /// Same as [`Self::connect_or_spawn`], with a custom readiness wait timeout.
+    ///
+    /// Validates the socket parent directory up front and verifies socket ownership and peer
+    /// credentials before accepting any existing or newly spawned daemon.
     pub async fn connect_or_spawn_with_timeout<F>(
         socket_path: PathBuf,
         timeout: Duration,
@@ -71,17 +74,30 @@ impl DaemonClient {
     where
         F: FnOnce(&Path) -> Result<(), PodraError>,
     {
-        match UnixStream::connect(&socket_path).await {
-            Ok(_) => return Ok(Self::new(socket_path)),
-            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+        let expected_uid = current_euid();
+        if let Some(parent) = socket_path.parent()
+            && parent.exists()
+        {
+            validate_socket_parent_dir(&socket_path, expected_uid)?;
+        }
+
+        let client = Self::new(socket_path.clone());
+        match std::fs::symlink_metadata(&socket_path) {
+            Ok(meta) => {
+                validate_socket_file(&meta, &socket_path, expected_uid)?;
+                if client.connect().await.is_ok() {
+                    return Ok(client);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
                 return Err(PodraError::Transport {
                     message: format!(
-                        "permission denied connecting to daemon socket {}: {err}",
+                        "failed to stat daemon socket {}: {err}",
                         socket_path.display()
                     ),
                 });
             }
-            Err(_) => {}
         }
 
         spawner(&socket_path)?;
@@ -89,8 +105,8 @@ impl DaemonClient {
         let deadline = tokio::time::Instant::now() + timeout;
         let mut backoff = INITIAL_SPAWN_BACKOFF;
         loop {
-            if UnixStream::connect(&socket_path).await.is_ok() {
-                return Ok(Self::new(socket_path));
+            if client.connect().await.is_ok() {
+                return Ok(client);
             }
             let now = tokio::time::Instant::now();
             if now >= deadline {

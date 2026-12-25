@@ -334,6 +334,7 @@ async fn emulator_exec_set_env_logs_errors_snapshots_and_offline_detection() {
 
     let handle = DeviceHandle {
         id: DeviceId::new("emu-5554"),
+        instance_id: crate::backend::DeviceInstanceId::default(),
         kind: DeviceKind::AndroidEmulator,
         serial: "emulator-5554".to_owned(),
         console_port: Some(5554),
@@ -738,4 +739,106 @@ async fn composite_backend_routes_emulator_and_usb_cleanly_inside_fleet() {
     // Releasing ephemeral emulator terminates QEMU cleanly.
     fleet.release(&lease.id).await.expect("release failed");
     assert!(!emu_runner.recorded_signals().is_empty());
+}
+
+#[tokio::test]
+async fn usb_and_emulator_adapters_reject_stale_instance_id_and_quote_shell_args() {
+    let dir = tempfile::tempdir().expect("tempdir failed");
+    let usb_runner = Arc::new(MockCommandRunner::new());
+    let usb = AndroidUsbAdapter::with_runner(
+        AndroidUsbConfig {
+            adb_bin: PathBuf::from("/sdk/platform-tools/adb"),
+        },
+        usb_runner.clone(),
+    );
+
+    // First discovery binds transport_id:1.
+    usb_runner.push_ok(b"List of devices attached\nSER123\tdevice model:Pixel_9 transport_id:1\n");
+    usb_runner.push_ok(b"35\n");
+    let first = usb.discover().await.expect("first discover");
+    assert_eq!(first.len(), 1);
+    let stale_handle = first[0].handle.clone();
+    assert_eq!(stale_handle.instance_id.as_str(), "usb-tid-1");
+
+    // Deep-link URI with `&` and shell metacharacters must be single-quoted for `adb shell`.
+    usb_runner.push_ok(b"Starting: Intent { dat=podra://open?a=1&b=2 }\n");
+    usb.exec(
+        &stale_handle,
+        DeviceOp::OpenDeepLink {
+            uri: "podra://open?a=1&b=$(id)".to_owned(),
+        },
+    )
+    .await
+    .expect("quoted deep link succeeds");
+    let last_run = usb_runner.recorded_runs().pop().expect("recorded run");
+    assert_eq!(
+        last_run.args.last().map(String::as_str),
+        Some("'podra://open?a=1&b=$(id)'")
+    );
+
+    // Reconnect under new transport_id:2 invalidates `stale_handle`.
+    usb_runner.push_ok(b"List of devices attached\nSER123\tdevice model:Pixel_9 transport_id:2\n");
+    usb_runner.push_ok(b"35\n");
+    let second = usb.discover().await.expect("second discover");
+    assert_eq!(second[0].handle.instance_id.as_str(), "usb-tid-2");
+
+    let err = usb
+        .exec(
+            &stale_handle,
+            DeviceOp::AppClearData {
+                package: "com.example.app".to_owned(),
+            },
+        )
+        .await
+        .expect_err("stale USB instance_id must fail with DeviceNotFound");
+    assert_eq!(
+        err,
+        PodraError::DeviceNotFound {
+            device_id: stale_handle.id.clone(),
+        }
+    );
+
+    // Emulator adapter also rejects stale handles after respawn on the same port.
+    let emu_runner = Arc::new(MockCommandRunner::new());
+    let emu = AndroidEmulatorAdapter::with_runner(test_emulator_config(&dir), emu_runner.clone());
+    let first_emu = emu
+        .spawn_clone(CloneSpec {
+            kind: Some(DeviceKind::AndroidEmulator),
+            avd_name: None,
+            api_level: Some(35),
+            snapshot_name: None,
+            console_port: 5554,
+            grpc_port: 8554,
+        })
+        .await
+        .expect("first spawn");
+
+    let second_emu = emu
+        .spawn_clone(CloneSpec {
+            kind: Some(DeviceKind::AndroidEmulator),
+            avd_name: None,
+            api_level: Some(35),
+            snapshot_name: None,
+            console_port: 5554,
+            grpc_port: 8554,
+        })
+        .await
+        .expect("second spawn");
+    assert_ne!(first_emu.handle.instance_id, second_emu.handle.instance_id);
+
+    let emu_err = emu
+        .exec(
+            &first_emu.handle,
+            DeviceOp::AppClearData {
+                package: "com.example.app".to_owned(),
+            },
+        )
+        .await
+        .expect_err("stale emulator instance_id must fail with DeviceNotFound");
+    assert_eq!(
+        emu_err,
+        PodraError::DeviceNotFound {
+            device_id: first_emu.handle.id.clone(),
+        }
+    );
 }

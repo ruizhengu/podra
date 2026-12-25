@@ -10,6 +10,9 @@ use zip::ZipArchive;
 use crate::error::PodraError;
 use crate::sdk::manifest::{ChecksumAlgorithm, hex_encode};
 
+const MAX_ARCHIVE_ENTRIES: usize = 100_000;
+const MAX_ARCHIVE_EXTRACTED_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+
 pub(super) fn verify_checksum(
     artifact: &str,
     bytes: &[u8],
@@ -72,6 +75,15 @@ pub(super) fn extract_zip_atomic(
             message: format!("failed to open ZIP archive `{archive_name}`: {err}"),
         })?;
 
+    if archive.len() > MAX_ARCHIVE_ENTRIES {
+        return Err(PodraError::SdkBootstrap {
+            message: format!(
+                "ZIP archive `{archive_name}` has {} entries, exceeding limit {MAX_ARCHIVE_ENTRIES}",
+                archive.len()
+            ),
+        });
+    }
+
     // First pass: validate EVERY entry path before creating staging directories or writing bytes.
     let mut validated_paths = Vec::with_capacity(archive.len());
     for i in 0..archive.len() {
@@ -99,6 +111,7 @@ pub(super) fn extract_zip_atomic(
         ),
     })?;
     let mut guard = StagingGuard::new(stage_dir.clone());
+    let mut total_extracted_bytes: u64 = 0;
 
     for (i, rel_path) in validated_paths.into_iter().enumerate() {
         let mut entry = archive
@@ -113,6 +126,23 @@ pub(super) fn extract_zip_atomic(
 
         let dest = stage_dir.join(&rel_path);
         if entry.is_dir() {
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent).map_err(|err| PodraError::SdkBootstrap {
+                    message: format!(
+                        "failed to create parent directory {}: {err}",
+                        parent.display()
+                    ),
+                })?;
+                ensure_no_symlink_ancestors(archive_name, entry.name(), &stage_dir, parent)?;
+            }
+            if let Ok(meta) = fs::symlink_metadata(&dest)
+                && meta.file_type().is_symlink()
+            {
+                return Err(PodraError::InvalidArchivePath {
+                    archive: archive_name.to_owned(),
+                    entry: entry.name().to_owned(),
+                });
+            }
             fs::create_dir_all(&dest).map_err(|err| PodraError::SdkBootstrap {
                 message: format!(
                     "failed to create extracted directory {}: {err}",
@@ -130,6 +160,15 @@ pub(super) fn extract_zip_atomic(
                 ),
             })?;
             ensure_no_symlink_ancestors(archive_name, entry.name(), &stage_dir, parent)?;
+        }
+
+        if let Ok(meta) = fs::symlink_metadata(&dest)
+            && meta.file_type().is_symlink()
+        {
+            return Err(PodraError::InvalidArchivePath {
+                archive: archive_name.to_owned(),
+                entry: entry.name().to_owned(),
+            });
         }
 
         let unix_mode = entry.unix_mode();
@@ -151,15 +190,25 @@ pub(super) fn extract_zip_atomic(
             continue;
         }
 
+        let remaining = MAX_ARCHIVE_EXTRACTED_BYTES.saturating_sub(total_extracted_bytes);
         let mut out = File::create(&dest).map_err(|err| PodraError::SdkBootstrap {
             message: format!("failed to create extracted file {}: {err}", dest.display()),
         })?;
-        io::copy(&mut entry, &mut out).map_err(|err| PodraError::SdkBootstrap {
+        let mut bounded = entry.take(remaining.saturating_add(1));
+        let written = io::copy(&mut bounded, &mut out).map_err(|err| PodraError::SdkBootstrap {
             message: format!(
                 "failed to extract `{}` from `{archive_name}`: {err}",
-                entry.name()
+                bounded.get_ref().name()
             ),
         })?;
+        total_extracted_bytes = total_extracted_bytes.saturating_add(written);
+        if total_extracted_bytes > MAX_ARCHIVE_EXTRACTED_BYTES {
+            return Err(PodraError::SdkBootstrap {
+                message: format!(
+                    "ZIP archive `{archive_name}` exceeded maximum extracted size ({MAX_ARCHIVE_EXTRACTED_BYTES} bytes)"
+                ),
+            });
+        }
 
         apply_unix_permissions(&dest, unix_mode)?;
     }

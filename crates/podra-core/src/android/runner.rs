@@ -2,11 +2,14 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio::process::{Child, Command};
 
 use crate::error::PodraError;
+
+const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct CommandSpec {
@@ -70,6 +73,11 @@ pub(super) trait CommandRunner: Send + Sync {
     async fn run(&self, spec: CommandSpec) -> Result<CommandOutput, PodraError>;
     async fn spawn_background(&self, spec: CommandSpec) -> Result<u32, PodraError>;
     fn is_process_alive(&self, pid: u32) -> bool;
+    /// Returns `true` when `pid` is alive and appears to be an Android emulator/QEMU process.
+    /// Defaults to `is_process_alive` for deterministic test fakes.
+    fn is_emulator_process(&self, pid: u32) -> bool {
+        self.is_process_alive(pid)
+    }
     fn signal_process(&self, pid: u32, force_kill: bool) -> Result<(), PodraError>;
 }
 
@@ -86,10 +94,7 @@ impl SystemCommandRunner {
     }
 
     fn reap_if_owned(&self, pid: u32) -> Option<bool> {
-        let mut children = self
-            .children
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut children = crate::lock_unpoisoned(&self.children);
         let child = children.get_mut(&pid)?;
         match child.try_wait() {
             Ok(Some(_status)) => {
@@ -112,14 +117,24 @@ impl CommandRunner for SystemCommandRunner {
         cmd.args(&spec.args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
         for (k, v) in &spec.env {
             cmd.env(k, v);
         }
 
-        let output = cmd.output().await.map_err(|err| PodraError::Backend {
-            message: format!("failed to execute `{}`: {err}", spec.program.display()),
-        })?;
+        let output = tokio::time::timeout(DEFAULT_COMMAND_TIMEOUT, cmd.output())
+            .await
+            .map_err(|_| PodraError::Backend {
+                message: format!(
+                    "command `{}` timed out after {}s",
+                    spec.program.display(),
+                    DEFAULT_COMMAND_TIMEOUT.as_secs()
+                ),
+            })?
+            .map_err(|err| PodraError::Backend {
+                message: format!("failed to execute `{}`: {err}", spec.program.display()),
+            })?;
 
         Ok(CommandOutput {
             status_code: output.status.code().unwrap_or(-1),
@@ -148,15 +163,39 @@ impl CommandRunner for SystemCommandRunner {
             ),
         })?;
 
-        let mut children = self
-            .children
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut children = crate::lock_unpoisoned(&self.children);
         // Opportunistically reap any previously exited children.
         children.retain(|_, existing| matches!(existing.try_wait(), Ok(None)));
         children.insert(pid, child);
 
         Ok(pid)
+    }
+
+    fn is_emulator_process(&self, pid: u32) -> bool {
+        if !self.is_process_alive(pid) {
+            return false;
+        }
+        if crate::lock_unpoisoned(&self.children).contains_key(&pid) {
+            return true;
+        }
+        #[cfg(unix)]
+        {
+            let Ok(out) = std::process::Command::new("ps")
+                .args(["-p", &pid.to_string(), "-o", "comm="])
+                .output()
+            else {
+                return false;
+            };
+            if !out.status.success() {
+                return false;
+            }
+            let comm = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+            comm.contains("qemu") || comm.contains("emulator")
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
     }
 
     fn is_process_alive(&self, pid: u32) -> bool {

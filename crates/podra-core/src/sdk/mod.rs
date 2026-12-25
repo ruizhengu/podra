@@ -446,54 +446,34 @@ impl<F: ArtifactFetcher> SdkBootstrap<F> {
     ) -> Result<ReadySdk, PodraError> {
         let _ = progress.send(BootstrapProgress::CheckingExistingSdk).await;
 
-        // 1. Idempotent adoption of existing valid ANDROID_HOME / ANDROID_SDK_ROOT.
-        if let Some(existing) = &self.existing_android_home
-            && is_sdk_complete(existing, &spec)
+        // 1. Idempotent adoption of existing valid ANDROID_HOME / ANDROID_SDK_ROOT or `~/.podra/sdk`.
+        for candidate in self
+            .existing_android_home
+            .iter()
+            .chain(std::iter::once(&self.sdk_root))
         {
-            let _ = progress
-                .send(BootstrapProgress::AdoptedExistingSdk {
-                    sdk_root: existing.clone(),
-                })
-                .await;
-            let avd_dir = synthesize_avd(&self.avd_home, &spec)?;
-            let _ = progress
-                .send(BootstrapProgress::SynthesizingAvd {
-                    avd_name: spec.avd_name.clone(),
-                    avd_dir,
-                })
-                .await;
-            let ready = build_ready_sdk(existing.clone(), self.avd_home.clone(), &spec, true);
-            let _ = progress
-                .send(BootstrapProgress::Ready {
-                    sdk_root: ready.sdk_root.clone(),
-                    avd_name: ready.avd_name.clone(),
-                })
-                .await;
-            return Ok(ready);
-        }
-
-        // 2. Idempotent reuse of Podra's own `~/.podra/sdk` when already complete.
-        if is_sdk_complete(&self.sdk_root, &spec) {
-            let _ = progress
-                .send(BootstrapProgress::AdoptedExistingSdk {
-                    sdk_root: self.sdk_root.clone(),
-                })
-                .await;
-            let avd_dir = synthesize_avd(&self.avd_home, &spec)?;
-            let _ = progress
-                .send(BootstrapProgress::SynthesizingAvd {
-                    avd_name: spec.avd_name.clone(),
-                    avd_dir,
-                })
-                .await;
-            let ready = build_ready_sdk(self.sdk_root.clone(), self.avd_home.clone(), &spec, true);
-            let _ = progress
-                .send(BootstrapProgress::Ready {
-                    sdk_root: ready.sdk_root.clone(),
-                    avd_name: ready.avd_name.clone(),
-                })
-                .await;
-            return Ok(ready);
+            if is_sdk_complete(candidate, &spec) {
+                let _ = progress
+                    .send(BootstrapProgress::AdoptedExistingSdk {
+                        sdk_root: candidate.clone(),
+                    })
+                    .await;
+                let avd_dir = synthesize_avd(&self.avd_home, &spec)?;
+                let _ = progress
+                    .send(BootstrapProgress::SynthesizingAvd {
+                        avd_name: spec.avd_name.clone(),
+                        avd_dir,
+                    })
+                    .await;
+                let ready = build_ready_sdk(candidate.clone(), self.avd_home.clone(), &spec, true);
+                let _ = progress
+                    .send(BootstrapProgress::Ready {
+                        sdk_root: ready.sdk_root.clone(),
+                        avd_name: ready.avd_name.clone(),
+                    })
+                    .await;
+                return Ok(ready);
+            }
         }
 
         // 3. Determine which minimal components are missing in `self.sdk_root`.
@@ -605,26 +585,42 @@ impl<F: ArtifactFetcher> SdkBootstrap<F> {
                     algorithm: item.package.checksum_alg.as_str().to_owned(),
                 })
                 .await;
-            verify_checksum(
-                &item.component,
-                &bytes,
-                item.package.checksum_alg,
-                &item.package.checksum_hex,
-            )?;
+            let checksum_component = item.component.clone();
+            let checksum_alg = item.package.checksum_alg;
+            let checksum_hex = item.package.checksum_hex.clone();
+            let bytes = tokio::task::spawn_blocking(move || {
+                verify_checksum(&checksum_component, &bytes, checksum_alg, &checksum_hex)?;
+                Ok::<Vec<u8>, PodraError>(bytes)
+            })
+            .await
+            .map_err(|err| PodraError::SdkBootstrap {
+                message: format!("checksum verification task failed: {err}"),
+            })??;
 
             let _ = progress
                 .send(BootstrapProgress::ExtractingComponent {
                     component: item.component.clone(),
                 })
                 .await;
-            extract_zip_atomic(
-                &item.component,
-                &bytes,
-                &item.target_dir,
-                &staging_parent,
-                &item.expected_top_dir,
-                &item.executables,
-            )?;
+            let extract_component = item.component.clone();
+            let target_dir = item.target_dir.clone();
+            let staging_dir = staging_parent.clone();
+            let expected_top_dir = item.expected_top_dir.clone();
+            let executables = item.executables.clone();
+            tokio::task::spawn_blocking(move || {
+                extract_zip_atomic(
+                    &extract_component,
+                    &bytes,
+                    &target_dir,
+                    &staging_dir,
+                    &expected_top_dir,
+                    &executables,
+                )
+            })
+            .await
+            .map_err(|err| PodraError::SdkBootstrap {
+                message: format!("archive extraction task failed: {err}"),
+            })??;
         }
 
         // Best-effort cleanup of empty staging parent directory.
@@ -719,9 +715,7 @@ fn build_ready_sdk(
 }
 
 fn default_podra_dir() -> PathBuf {
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".podra")
+    crate::config::default_podra_dir()
 }
 
 fn detect_env_android_home() -> Option<PathBuf> {

@@ -1,5 +1,6 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 
@@ -8,8 +9,10 @@ use crate::android::adb::{
 };
 use crate::android::runner::{CommandRunner, SystemCommandRunner};
 use crate::backend::{
-    CloneSpec, DeviceBackend, DeviceHandle, DiscoveredDevice, HealthState, SpawnedDevice,
+    CloneSpec, DeviceBackend, DeviceHandle, DeviceInstanceId, DiscoveredDevice, HealthState,
+    SpawnedDevice,
 };
+use crate::config::default_podra_dir;
 use crate::error::PodraError;
 use crate::types::{DeviceId, DeviceKind, DeviceOp, DeviceOpResult, SnapshotInfo, SnapshotOp};
 
@@ -21,9 +24,7 @@ pub struct AndroidUsbConfig {
 
 impl Default for AndroidUsbConfig {
     fn default() -> Self {
-        let adb_bin = dirs::home_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join(".podra")
+        let adb_bin = default_podra_dir()
             .join("sdk")
             .join("platform-tools")
             .join("adb");
@@ -38,6 +39,7 @@ impl Default for AndroidUsbConfig {
 pub struct AndroidUsbAdapter {
     config: AndroidUsbConfig,
     runner: Arc<dyn CommandRunner>,
+    instances: Mutex<HashMap<DeviceId, DeviceInstanceId>>,
 }
 
 impl AndroidUsbAdapter {
@@ -46,12 +48,29 @@ impl AndroidUsbAdapter {
         Self {
             config,
             runner: Arc::new(SystemCommandRunner::new()),
+            instances: Mutex::new(HashMap::new()),
         }
     }
 
     #[cfg(test)]
     pub(super) fn with_runner(config: AndroidUsbConfig, runner: Arc<dyn CommandRunner>) -> Self {
-        Self { config, runner }
+        Self {
+            config,
+            runner,
+            instances: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn verify_instance(&self, handle: &DeviceHandle) -> Result<(), PodraError> {
+        let instances = crate::lock_unpoisoned(&self.instances);
+        if let Some(live_id) = instances.get(&handle.id)
+            && live_id != &handle.instance_id
+        {
+            return Err(PodraError::DeviceNotFound {
+                device_id: handle.id.clone(),
+            });
+        }
+        Ok(())
     }
 }
 
@@ -103,9 +122,16 @@ impl DeviceBackend for AndroidUsbAdapter {
                 .or(entry.device)
                 .unwrap_or_else(|| entry.serial.clone());
 
+            let id = DeviceId::new(format!("usb-{}", entry.serial));
+            let instance_id = DeviceInstanceId::new(match entry.transport_id {
+                Some(ref tid) => format!("usb-tid-{tid}"),
+                None => format!("usb-serial-{}", entry.serial),
+            });
+
             discovered.push(DiscoveredDevice {
                 handle: DeviceHandle {
-                    id: DeviceId::new(format!("usb-{}", entry.serial)),
+                    id,
+                    instance_id,
                     kind: DeviceKind::AndroidUsb,
                     serial: entry.serial,
                     console_port: None,
@@ -118,6 +144,13 @@ impl DeviceBackend for AndroidUsbAdapter {
         }
 
         discovered.sort_by(|a, b| a.handle.id.cmp(&b.handle.id));
+        {
+            let mut instances = crate::lock_unpoisoned(&self.instances);
+            instances.clear();
+            for dev in &discovered {
+                instances.insert(dev.handle.id.clone(), dev.handle.instance_id.clone());
+            }
+        }
         Ok(discovered)
     }
 
@@ -148,6 +181,7 @@ impl DeviceBackend for AndroidUsbAdapter {
         handle: &DeviceHandle,
         op: DeviceOp,
     ) -> Result<DeviceOpResult, PodraError> {
+        self.verify_instance(handle)?;
         exec_adb_op(
             self.runner.as_ref(),
             &self.config.adb_bin,
@@ -159,6 +193,7 @@ impl DeviceBackend for AndroidUsbAdapter {
     }
 
     async fn health_recover(&self, handle: &DeviceHandle) -> Result<HealthState, PodraError> {
+        self.verify_instance(handle)?;
         recover_adb_device(self.runner.as_ref(), &self.config.adb_bin, &handle.serial).await
     }
 }
