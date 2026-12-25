@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -23,6 +24,9 @@ use crate::types::{
 
 const DEFAULT_CLIENT_EVENT_CAPACITY: usize = 256;
 const SUBSCRIBER_LIVENESS_POLL: Duration = Duration::from_millis(250);
+const DEFAULT_SPAWN_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+const INITIAL_SPAWN_BACKOFF: Duration = Duration::from_millis(15);
+const MAX_SPAWN_BACKOFF: Duration = Duration::from_millis(100);
 
 /// Unix-domain-socket [`FleetControl`] adapter talking to [`super::DaemonServer`].
 ///
@@ -45,6 +49,85 @@ impl DaemonClient {
             event_channel_capacity: DEFAULT_CLIENT_EVENT_CAPACITY,
             auth_token: None,
         }
+    }
+
+    /// Connects to an existing daemon at `socket_path`, or lazily invokes `spawner` and waits
+    /// with bounded exponential backoff until the socket becomes connectable.
+    ///
+    /// If a daemon is already accepting connections on `socket_path`, `spawner` is NOT called.
+    pub async fn connect_or_spawn<F>(socket_path: PathBuf, spawner: F) -> Result<Self, PodraError>
+    where
+        F: FnOnce(&Path) -> Result<(), PodraError>,
+    {
+        Self::connect_or_spawn_with_timeout(socket_path, DEFAULT_SPAWN_WAIT_TIMEOUT, spawner).await
+    }
+
+    /// Same as [`Self::connect_or_spawn`], with a custom readiness wait timeout.
+    ///
+    /// Validates the socket parent directory up front and verifies socket ownership and peer
+    /// credentials before accepting any existing or newly spawned daemon.
+    pub async fn connect_or_spawn_with_timeout<F>(
+        socket_path: PathBuf,
+        timeout: Duration,
+        spawner: F,
+    ) -> Result<Self, PodraError>
+    where
+        F: FnOnce(&Path) -> Result<(), PodraError>,
+    {
+        let expected_uid = current_euid();
+        if let Some(parent) = socket_path.parent()
+            && parent.exists()
+        {
+            validate_socket_parent_dir(&socket_path, expected_uid)?;
+        }
+
+        let client = Self::new(socket_path.clone());
+        match std::fs::symlink_metadata(&socket_path) {
+            Ok(meta) => {
+                validate_socket_file(&meta, &socket_path, expected_uid)?;
+                if client.connect().await.is_ok() {
+                    return Ok(client);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(PodraError::Transport {
+                    message: format!(
+                        "failed to stat daemon socket {}: {err}",
+                        socket_path.display()
+                    ),
+                });
+            }
+        }
+
+        spawner(&socket_path)?;
+
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut backoff = INITIAL_SPAWN_BACKOFF;
+        loop {
+            if client.connect().await.is_ok() {
+                return Ok(client);
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Err(PodraError::Transport {
+                    message: format!(
+                        "timed out after {}ms waiting for spawned daemon socket {}",
+                        timeout.as_millis(),
+                        socket_path.display()
+                    ),
+                });
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            tokio::time::sleep(backoff.min(remaining)).await;
+            backoff = backoff.saturating_mul(2).min(MAX_SPAWN_BACKOFF);
+        }
+    }
+
+    /// Connects to an existing daemon at `socket_path`, or spawns the current executable as a
+    /// detached `daemon --socket <path>` background process and waits for readiness.
+    pub async fn connect_or_spawn_default(socket_path: PathBuf) -> Result<Self, PodraError> {
+        Self::connect_or_spawn(socket_path, spawn_detached_daemon).await
     }
 
     #[must_use]
@@ -349,5 +432,151 @@ impl FleetControl for DaemonClient {
 async fn wait_for_no_receivers(tx: &broadcast::Sender<FleetEvent>) {
     while tx.receiver_count() > 0 {
         tokio::time::sleep(SUBSCRIBER_LIVENESS_POLL).await;
+    }
+}
+
+/// Default daemon spawner: launches `current_exe() daemon --socket <socket_path>` detached
+/// in its own process session so it outlives the invoking CLI command.
+fn spawn_detached_daemon(socket_path: &Path) -> Result<(), PodraError> {
+    let exe = std::env::current_exe().map_err(|err| PodraError::Transport {
+        message: format!("failed to resolve current executable for daemon auto-spawn: {err}"),
+    })?;
+
+    let mut cmd = Command::new(&exe);
+    cmd.arg("daemon")
+        .arg("--socket")
+        .arg(socket_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: `setsid()` is async-signal-safe per POSIX and detaches the child daemon from
+        // the caller's controlling terminal/process group.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+
+    cmd.spawn().map_err(|err| PodraError::Transport {
+        message: format!("failed to spawn detached daemon `{}`: {err}", exe.display()),
+    })?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::config::FleetConfig;
+    use crate::daemon::DaemonServer;
+    use crate::fleet::Fleet;
+    use crate::testing::{FakeDeviceBackend, FakeMemoryProbe};
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    fn make_test_fleet() -> Arc<dyn FleetControl> {
+        let backend = Arc::new(FakeDeviceBackend::new());
+        Arc::new(Fleet::with_memory_probe(
+            backend,
+            FleetConfig::default(),
+            Arc::new(FakeMemoryProbe::new(16 * GIB)),
+        ))
+    }
+
+    #[tokio::test]
+    async fn connect_or_spawn_skips_spawner_when_daemon_already_running() {
+        let dir = tempfile::tempdir().expect("tempdir failed");
+        let socket_path = dir.path().join("daemon.sock");
+        let handle = DaemonServer::bind(socket_path.clone(), make_test_fleet())
+            .expect("bind failed")
+            .spawn();
+
+        let spawn_calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = Arc::clone(&spawn_calls);
+        let client = DaemonClient::connect_or_spawn(socket_path, move |_| {
+            calls_clone.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+        .await
+        .expect("connect_or_spawn should succeed");
+
+        assert_eq!(spawn_calls.load(Ordering::SeqCst), 0);
+        assert!(
+            client
+                .list_devices()
+                .await
+                .expect("list_devices failed")
+                .is_empty()
+        );
+
+        handle.shutdown().await.expect("shutdown failed");
+    }
+
+    #[tokio::test]
+    async fn connect_or_spawn_invokes_spawner_lazily_and_waits_for_socket() {
+        let dir = tempfile::tempdir().expect("tempdir failed");
+        let socket_path = dir.path().join("lazy.sock");
+        let spawn_calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = Arc::clone(&spawn_calls);
+        let handle_slot = Arc::new(std::sync::Mutex::new(None));
+        let slot_clone = Arc::clone(&handle_slot);
+
+        let rt = tokio::runtime::Handle::current();
+        let client = DaemonClient::connect_or_spawn(socket_path.clone(), move |path| {
+            calls_clone.fetch_add(1, Ordering::SeqCst);
+            let path = path.to_path_buf();
+            let slot = Arc::clone(&slot_clone);
+            rt.spawn(async move {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                let handle = DaemonServer::bind(path, make_test_fleet())
+                    .expect("delayed bind failed")
+                    .spawn();
+                *slot.lock().expect("slot lock") = Some(handle);
+            });
+            Ok(())
+        })
+        .await
+        .expect("connect_or_spawn should succeed once server binds");
+
+        assert_eq!(spawn_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            client
+                .list_devices()
+                .await
+                .expect("list_devices failed")
+                .is_empty()
+        );
+
+        let handle = handle_slot
+            .lock()
+            .expect("slot lock")
+            .take()
+            .expect("daemon handle should be stored");
+        handle.shutdown().await.expect("shutdown failed");
+    }
+
+    #[tokio::test]
+    async fn connect_or_spawn_times_out_cleanly_if_spawner_never_binds() {
+        let dir = tempfile::tempdir().expect("tempdir failed");
+        let socket_path = dir.path().join("missing.sock");
+
+        let res = DaemonClient::connect_or_spawn_with_timeout(
+            socket_path,
+            Duration::from_millis(80),
+            |_| Ok(()),
+        )
+        .await;
+
+        assert!(matches!(res, Err(PodraError::Transport { .. })));
     }
 }

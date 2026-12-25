@@ -1035,6 +1035,7 @@ impl<B: DeviceBackend + 'static> Fleet<B> {
         };
 
         let clone_spec = CloneSpec {
+            kind: spec.kind,
             avd_name: spec.avd_name,
             api_level: spec.api_level,
             snapshot_name: spec.snapshot_name,

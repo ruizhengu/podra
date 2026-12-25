@@ -1,0 +1,685 @@
+use std::path::Path;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+
+use crate::android::runner::{CommandOutput, CommandRunner, CommandSpec};
+use crate::backend::{DeviceHandle, HealthState};
+use crate::error::PodraError;
+use crate::types::{DeviceId, DeviceOp, DeviceOpResult};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum AdbDeviceState {
+    Device,
+    Offline,
+    Unauthorized,
+    Bootloader,
+    Recovery,
+    Other(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct AdbDeviceEntry {
+    pub serial: String,
+    pub state: AdbDeviceState,
+    pub model: Option<String>,
+    pub device: Option<String>,
+    pub transport_id: Option<String>,
+}
+
+/// Safely quotes a single argument for `adb shell` (`/system/bin/sh -c`) when it contains
+/// shell metacharacters or whitespace, preventing command injection and broken deep-link URLs.
+pub(super) fn shell_quote(arg: &str) -> String {
+    if !arg.is_empty()
+        && arg.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'/' | b'@' | b'+')
+        })
+    {
+        return arg.to_owned();
+    }
+    let mut quoted = String::with_capacity(arg.len() + 2);
+    quoted.push('\'');
+    for ch in arg.chars() {
+        if ch == '\'' {
+            quoted.push_str("'\\''");
+        } else {
+            quoted.push(ch);
+        }
+    }
+    quoted.push('\'');
+    quoted
+}
+
+/// Parses `adb devices -l` stdout cleanly, tolerating daemon startup banners, blank lines,
+/// ghost/`offline`, and `unauthorized` entries without aborting parsing of healthy devices.
+pub(super) fn parse_adb_devices_l(stdout: &str) -> Vec<AdbDeviceEntry> {
+    let mut entries = Vec::new();
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim();
+        if line.is_empty()
+            || line.starts_with("List of devices")
+            || line.starts_with('*')
+            || line.starts_with("adb server")
+        {
+            continue;
+        }
+
+        let mut parts = line.split_whitespace();
+        let Some(serial) = parts.next() else {
+            continue;
+        };
+        let Some(raw_state) = parts.next() else {
+            continue;
+        };
+
+        let state = match raw_state {
+            "device" => AdbDeviceState::Device,
+            "offline" => AdbDeviceState::Offline,
+            "unauthorized" => AdbDeviceState::Unauthorized,
+            "bootloader" => AdbDeviceState::Bootloader,
+            "recovery" => AdbDeviceState::Recovery,
+            other => AdbDeviceState::Other(other.to_owned()),
+        };
+
+        let mut model = None;
+        let mut device = None;
+        let mut transport_id = None;
+
+        for token in parts {
+            if let Some((key, val)) = token.split_once(':') {
+                match key {
+                    "model" => model = Some(val.to_owned()),
+                    "device" => device = Some(val.to_owned()),
+                    "transport_id" => transport_id = Some(val.to_owned()),
+                    _ => {}
+                }
+            }
+        }
+
+        entries.push(AdbDeviceEntry {
+            serial: serial.to_owned(),
+            state,
+            model,
+            device,
+            transport_id,
+        });
+    }
+    entries
+}
+
+/// Classifies an ADB error into [`PodraError::DeviceOffline`] when the failure indicates a
+/// transient/ghost/disconnected transport, or [`PodraError::Backend`] otherwise.
+pub(super) fn classify_adb_error(device_id: &DeviceId, stdout: &str, stderr: &str) -> PodraError {
+    let combined = format!("{stdout}\n{stderr}");
+    let lower = combined.to_ascii_lowercase();
+    let is_offline = lower.contains("device offline")
+        || lower.contains("not found")
+        || lower.contains("device unauthorized")
+        || lower.contains("protocol fault")
+        || lower.contains("connection reset")
+        || lower.contains("broken pipe")
+        || lower.contains("cannot connect to daemon")
+        || lower.contains("error: closed")
+        || lower.contains("no devices/emulators found");
+
+    let message = combined.trim().to_owned();
+    let message = if message.is_empty() {
+        "adb command failed with empty output".to_owned()
+    } else {
+        message
+    };
+
+    if is_offline {
+        PodraError::DeviceOffline {
+            device_id: device_id.clone(),
+            message,
+        }
+    } else {
+        PodraError::Backend { message }
+    }
+}
+
+pub(super) async fn run_adb(
+    runner: &dyn CommandRunner,
+    adb_bin: &Path,
+    serial: Option<&str>,
+    args: &[&str],
+) -> Result<CommandOutput, PodraError> {
+    let mut spec = CommandSpec::new(adb_bin);
+    if let Some(serial) = serial {
+        spec = spec.arg("-s").arg(serial);
+    }
+    spec = spec.args(args.iter().copied());
+    runner.run(spec).await
+}
+
+pub(super) async fn exec_adb_op(
+    runner: &dyn CommandRunner,
+    adb_bin: &Path,
+    handle: &DeviceHandle,
+    op: DeviceOp,
+    is_emulator: bool,
+) -> Result<DeviceOpResult, PodraError> {
+    match op {
+        DeviceOp::AppInstall { apk_path } => {
+            let out = run_adb(
+                runner,
+                adb_bin,
+                Some(&handle.serial),
+                &["install", "-r", "-t", &apk_path],
+            )
+            .await?;
+            let stdout = out.stdout_str();
+            let stderr = out.stderr_str();
+            if !out.success() || stdout.contains("Failure") || stderr.contains("Failure") {
+                return Err(classify_adb_error(&handle.id, &stdout, &stderr));
+            }
+            Ok(DeviceOpResult::Ok {
+                message: format!("installed {apk_path}"),
+            })
+        }
+        DeviceOp::AppClearData { package } => {
+            let quoted_pkg = shell_quote(&package);
+            let out = run_adb(
+                runner,
+                adb_bin,
+                Some(&handle.serial),
+                &["shell", "pm", "clear", &quoted_pkg],
+            )
+            .await?;
+            let stdout = out.stdout_str();
+            let stderr = out.stderr_str();
+            if !out.success() || stdout.contains("Failed") {
+                return Err(classify_adb_error(&handle.id, &stdout, &stderr));
+            }
+            Ok(DeviceOpResult::Ok {
+                message: format!("cleared data for {package}"),
+            })
+        }
+        DeviceOp::OpenDeepLink { uri } => {
+            let quoted_uri = shell_quote(&uri);
+            let out = run_adb(
+                runner,
+                adb_bin,
+                Some(&handle.serial),
+                &[
+                    "shell",
+                    "am",
+                    "start",
+                    "-a",
+                    "android.intent.action.VIEW",
+                    "-d",
+                    &quoted_uri,
+                ],
+            )
+            .await?;
+            let stdout = out.stdout_str();
+            let stderr = out.stderr_str();
+            if !out.success() || stdout.contains("Error:") || stderr.contains("Error:") {
+                return Err(classify_adb_error(&handle.id, &stdout, &stderr));
+            }
+            Ok(DeviceOpResult::Ok {
+                message: format!("opened {uri}"),
+            })
+        }
+        DeviceOp::SetEnv {
+            dark_mode,
+            font_scale,
+            locale,
+            gps,
+            network,
+            permissions,
+        } => {
+            exec_set_env(
+                runner,
+                adb_bin,
+                handle,
+                is_emulator,
+                SetEnvParams {
+                    dark_mode,
+                    font_scale,
+                    locale,
+                    gps,
+                    network,
+                    permissions,
+                },
+            )
+            .await
+        }
+        DeviceOp::LogsErrors { since_ms, package } => {
+            exec_logs_errors(runner, adb_bin, handle, since_ms, package).await
+        }
+        DeviceOp::Screenshot => {
+            let out = run_adb(
+                runner,
+                adb_bin,
+                Some(&handle.serial),
+                &["exec-out", "screencap", "-p"],
+            )
+            .await?;
+            if !out.success() || out.stdout.is_empty() {
+                return Err(classify_adb_error(
+                    &handle.id,
+                    &out.stdout_str(),
+                    &out.stderr_str(),
+                ));
+            }
+            Ok(DeviceOpResult::Screenshot {
+                mime_type: "image/png".to_owned(),
+                data_base64: BASE64_STANDARD.encode(&out.stdout),
+            })
+        }
+        DeviceOp::UiTree => {
+            let out = run_adb(
+                runner,
+                adb_bin,
+                Some(&handle.serial),
+                &["exec-out", "uiautomator", "dump", "/dev/tty"],
+            )
+            .await?;
+            let stdout = out.stdout_str();
+            let stderr = out.stderr_str();
+            if !out.success() {
+                return Err(classify_adb_error(&handle.id, &stdout, &stderr));
+            }
+            let xml = strip_uiautomator_footer(&stdout);
+            if xml.is_empty() {
+                return Err(PodraError::Backend {
+                    message: "uiautomator returned empty UI hierarchy".to_owned(),
+                });
+            }
+            Ok(DeviceOpResult::UiTree { xml })
+        }
+    }
+}
+
+struct SetEnvParams {
+    dark_mode: Option<bool>,
+    font_scale: Option<f32>,
+    locale: Option<String>,
+    gps: Option<(f64, f64)>,
+    network: Option<String>,
+    permissions: Vec<String>,
+}
+
+async fn exec_set_env(
+    runner: &dyn CommandRunner,
+    adb_bin: &Path,
+    handle: &DeviceHandle,
+    is_emulator: bool,
+    params: SetEnvParams,
+) -> Result<DeviceOpResult, PodraError> {
+    let mut applied = Vec::new();
+
+    if let Some(dark) = params.dark_mode {
+        let mode = if dark { "yes" } else { "no" };
+        run_adb_checked(
+            runner,
+            adb_bin,
+            handle,
+            &["shell", "cmd", "uimode", "night", mode],
+        )
+        .await?;
+        applied.push(format!("dark_mode={dark}"));
+    }
+
+    if let Some(scale) = params.font_scale {
+        let scale_str = format!("{scale}");
+        run_adb_checked(
+            runner,
+            adb_bin,
+            handle,
+            &[
+                "shell",
+                "settings",
+                "put",
+                "system",
+                "font_scale",
+                &scale_str,
+            ],
+        )
+        .await?;
+        applied.push(format!("font_scale={scale_str}"));
+    }
+
+    if let Some(locale) = params.locale {
+        let quoted_locale = shell_quote(&locale);
+        run_adb_checked(
+            runner,
+            adb_bin,
+            handle,
+            &[
+                "shell",
+                "settings",
+                "put",
+                "system",
+                "system_locales",
+                &quoted_locale,
+            ],
+        )
+        .await?;
+        applied.push(format!("locale={locale}"));
+    }
+
+    if let Some((lat, lon)) = params.gps {
+        if !is_emulator {
+            return Err(PodraError::UnsupportedOnPhysicalDevice {
+                operation: "set_env.gps".to_owned(),
+            });
+        }
+        // Android emulator `geo fix` expects `<longitude> <latitude>`.
+        let lon_str = format!("{lon}");
+        let lat_str = format!("{lat}");
+        run_adb_checked(
+            runner,
+            adb_bin,
+            handle,
+            &["emu", "geo", "fix", &lon_str, &lat_str],
+        )
+        .await?;
+        applied.push(format!("gps=({lat},{lon})"));
+    }
+
+    if let Some(network) = params.network {
+        if is_emulator {
+            run_adb_checked(
+                runner,
+                adb_bin,
+                handle,
+                &["emu", "network", "speed", &network],
+            )
+            .await?;
+        } else {
+            let mode = match network.to_ascii_lowercase().as_str() {
+                "offline" | "airplane" | "none" => "enable",
+                "full" | "online" => "disable",
+                _ => {
+                    return Err(PodraError::UnsupportedOnPhysicalDevice {
+                        operation: format!("set_env.network({network})"),
+                    });
+                }
+            };
+            run_adb_checked(
+                runner,
+                adb_bin,
+                handle,
+                &["shell", "cmd", "connectivity", "airplane-mode", mode],
+            )
+            .await?;
+        }
+        applied.push(format!("network={network}"));
+    }
+
+    for perm_spec in params.permissions {
+        let Some((pkg, perm)) = perm_spec.split_once(':') else {
+            return Err(PodraError::Backend {
+                message: format!(
+                    "invalid permission specification `{perm_spec}`: expected `<package>:<permission>`"
+                ),
+            });
+        };
+        let quoted_pkg = shell_quote(pkg);
+        let quoted_perm = shell_quote(perm);
+        run_adb_checked(
+            runner,
+            adb_bin,
+            handle,
+            &["shell", "pm", "grant", &quoted_pkg, &quoted_perm],
+        )
+        .await?;
+        applied.push(format!("grant={perm_spec}"));
+    }
+
+    let message = if applied.is_empty() {
+        "no environment changes requested".to_owned()
+    } else {
+        format!("applied {}", applied.join(", "))
+    };
+    Ok(DeviceOpResult::Ok { message })
+}
+
+async fn exec_logs_errors(
+    runner: &dyn CommandRunner,
+    adb_bin: &Path,
+    handle: &DeviceHandle,
+    since_ms: Option<u64>,
+    package: Option<String>,
+) -> Result<DeviceOpResult, PodraError> {
+    let mut resolved_pid: Option<String> = None;
+    if let Some(ref pkg) = package {
+        let quoted_pkg = shell_quote(pkg);
+        let pid_out = run_adb(
+            runner,
+            adb_bin,
+            Some(&handle.serial),
+            &["shell", "pidof", "-s", &quoted_pkg],
+        )
+        .await?;
+        if pid_out.success() {
+            let trimmed = pid_out.stdout_str().trim().to_owned();
+            if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                resolved_pid = Some(trimmed);
+            }
+        } else {
+            // If ADB itself failed due to offline device, surface DeviceOffline immediately.
+            let err = classify_adb_error(&handle.id, &pid_out.stdout_str(), &pid_out.stderr_str());
+            if err.is_recoverable_device_error() {
+                return Err(err);
+            }
+        }
+    }
+
+    let mut owned_args: Vec<String> = vec![
+        "logcat".to_owned(),
+        "-d".to_owned(),
+        "-v".to_owned(),
+        "threadtime".to_owned(),
+    ];
+    if let Some(ms) = since_ms {
+        owned_args.push("-T".to_owned());
+        owned_args.push(format!("{}.{:03}", ms / 1000, ms % 1000));
+    }
+    if let Some(ref pid) = resolved_pid {
+        owned_args.push(format!("--pid={pid}"));
+    }
+    owned_args.push("*:E".to_owned());
+
+    let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
+    let out = run_adb(runner, adb_bin, Some(&handle.serial), &arg_refs).await?;
+    let stdout = out.stdout_str();
+    let stderr = out.stderr_str();
+    if !out.success() {
+        return Err(classify_adb_error(&handle.id, &stdout, &stderr));
+    }
+
+    // When `pidof` resolved a running PID, logcat already filtered by PID; otherwise
+    // filter the structured crash/ANR/error summary by package name (handles already-crashed apps).
+    let filter_pkg = if resolved_pid.is_some() {
+        None
+    } else {
+        package.as_deref()
+    };
+    let entries = parse_logcat_errors(&stdout, filter_pkg);
+    Ok(DeviceOpResult::Logs { entries })
+}
+
+/// Extracts structured crash, ANR, FATAL, and error entries from `logcat -v threadtime` output.
+pub(super) fn parse_logcat_errors(raw: &str, package_filter: Option<&str>) -> Vec<String> {
+    let mut entries = Vec::new();
+    let mut active_crash_block = false;
+    let mut crash_block_matches_pkg = package_filter.is_none();
+
+    for raw_line in raw.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with("--------- beginning of") {
+            active_crash_block = false;
+            continue;
+        }
+
+        let is_crash_header = line.contains("FATAL EXCEPTION")
+            || line.contains("ANR in ")
+            || line.contains("Build fingerprint:")
+            || line.contains("Abort message:")
+            || line.contains("Fatal signal ");
+
+        if is_crash_header {
+            active_crash_block = true;
+            crash_block_matches_pkg = package_filter.is_none_or(|pkg| line.contains(pkg));
+            if crash_block_matches_pkg {
+                entries.push(line.to_owned());
+            }
+            continue;
+        }
+
+        if active_crash_block {
+            if let Some(pkg) = package_filter
+                && !crash_block_matches_pkg
+                && line.contains(pkg)
+            {
+                crash_block_matches_pkg = true;
+            }
+            let is_crash_detail = line.contains("AndroidRuntime")
+                || line.contains("DEBUG")
+                || line.contains("ActivityManager")
+                || line.contains("Process:")
+                || line.contains("Caused by:")
+                || line.contains("\tat ")
+                || line.contains(" at ")
+                || line.contains("backtrace:");
+            if is_crash_detail {
+                if crash_block_matches_pkg {
+                    entries.push(line.to_owned());
+                }
+                continue;
+            }
+            active_crash_block = false;
+        }
+
+        if is_error_or_fatal_threadtime_line(line)
+            && package_filter.is_none_or(|pkg| line.contains(pkg))
+        {
+            entries.push(line.to_owned());
+        }
+    }
+
+    entries
+}
+
+fn is_error_or_fatal_threadtime_line(line: &str) -> bool {
+    // Threadtime format: `MM-DD HH:MM:SS.mmm  PID  TID LEVEL TAG: message`
+    let mut tokens = line.split_whitespace();
+    let _date = tokens.next();
+    let _time = tokens.next();
+    let _pid = tokens.next();
+    let _tid = tokens.next();
+    matches!(tokens.next(), Some("E" | "F"))
+}
+
+pub(super) fn parse_snapshot_list(stdout: &str) -> Vec<String> {
+    let mut tags = Vec::new();
+    let mut in_table = false;
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line == "OK" || line.starts_with("List of snapshots") {
+            continue;
+        }
+        if line.starts_with("ID") && line.contains("TAG") {
+            in_table = true;
+            continue;
+        }
+        if line
+            .chars()
+            .all(|c| c == '-' || c == '=' || c.is_whitespace())
+        {
+            in_table = true;
+            continue;
+        }
+        if line.starts_with("KO:") {
+            continue;
+        }
+
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if in_table {
+            // Typical row: `<id> <tag> <size> <date> <time> <clock>`
+            if parts.len() >= 2 {
+                let tag = parts[1];
+                if !tags.iter().any(|existing| existing == tag) {
+                    tags.push(tag.to_owned());
+                }
+            }
+        } else if let Some(first) = parts.first()
+            && !tags.iter().any(|existing| existing == first)
+        {
+            tags.push((*first).to_owned());
+        }
+    }
+    tags
+}
+
+pub(super) async fn recover_adb_device(
+    runner: &dyn CommandRunner,
+    adb_bin: &Path,
+    serial: &str,
+) -> Result<HealthState, PodraError> {
+    if is_adb_state_device(runner, adb_bin, serial).await? {
+        return Ok(HealthState::Healthy);
+    }
+
+    // Attempt targeted reconnect first.
+    let _ = run_adb(runner, adb_bin, Some(serial), &["reconnect"]).await;
+    if is_adb_state_device(runner, adb_bin, serial).await? {
+        return Ok(HealthState::Recovered);
+    }
+
+    // Fall back to global offline reconnect + server ensure.
+    let _ = run_adb(runner, adb_bin, None, &["reconnect", "offline"]).await;
+    let _ = run_adb(runner, adb_bin, None, &["start-server"]).await;
+    if is_adb_state_device(runner, adb_bin, serial).await? {
+        return Ok(HealthState::Recovered);
+    }
+
+    Ok(HealthState::Unhealthy {
+        reason: format!("device `{serial}` did not return to `device` state after ADB reconnect"),
+    })
+}
+
+async fn is_adb_state_device(
+    runner: &dyn CommandRunner,
+    adb_bin: &Path,
+    serial: &str,
+) -> Result<bool, PodraError> {
+    let out = run_adb(runner, adb_bin, Some(serial), &["get-state"]).await?;
+    Ok(out.success() && out.stdout_str().trim() == "device")
+}
+
+async fn run_adb_checked(
+    runner: &dyn CommandRunner,
+    adb_bin: &Path,
+    handle: &DeviceHandle,
+    args: &[&str],
+) -> Result<CommandOutput, PodraError> {
+    let out = run_adb(runner, adb_bin, Some(&handle.serial), args).await?;
+    if !out.success() {
+        return Err(classify_adb_error(
+            &handle.id,
+            &out.stdout_str(),
+            &out.stderr_str(),
+        ));
+    }
+    Ok(out)
+}
+
+fn strip_uiautomator_footer(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(end_idx) = trimmed.rfind("</hierarchy>") {
+        let start_idx = trimmed.find("<?xml").or_else(|| trimmed.find("<hierarchy"));
+        if let Some(start) = start_idx {
+            return trimmed[start..end_idx + "</hierarchy>".len()].to_owned();
+        }
+    }
+    trimmed
+        .trim_end_matches("UI hierchary dumped to: /dev/tty")
+        .trim_end_matches("UI hierarchy dumped to: /dev/tty")
+        .trim()
+        .to_owned()
+}

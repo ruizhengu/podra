@@ -3,6 +3,12 @@ use std::time::Duration;
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
+pub(crate) fn default_podra_dir() -> PathBuf {
+    dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".podra")
+}
+
 /// Configuration for the `Fleet` control plane and local daemon transport.
 #[derive(Debug, Clone)]
 pub struct FleetConfig {
@@ -31,9 +37,7 @@ pub struct FleetConfig {
 
 impl Default for FleetConfig {
     fn default() -> Self {
-        let base_dir = dirs::home_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join(".podra");
+        let base_dir = default_podra_dir();
         Self {
             socket_path: base_dir.join("daemon.sock"),
             host_ram_floor_bytes: 4 * GIB,
