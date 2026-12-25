@@ -3685,9 +3685,14 @@ dependencies = [
 name = "podra-app"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "gpui",
  "gpui_platform",
+ "libc",
  "podra-core",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
