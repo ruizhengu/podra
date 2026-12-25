@@ -17,13 +17,54 @@ use podra_core::{
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
+fn parse_cli_args() -> (bool, Option<PathBuf>) {
+    let mut demo_mode = false;
+    let mut custom_socket = None;
+    let mut iter = std::env::args().skip(1);
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--demo" => demo_mode = true,
+            "--socket" => {
+                if let Some(next) = iter.next()
+                    && !next.starts_with("--")
+                {
+                    custom_socket = Some(PathBuf::from(next));
+                }
+            }
+            _ => {}
+        }
+    }
+    (demo_mode, custom_socket)
+}
+
+#[cfg(target_os = "macos")]
+fn query_host_total_ram_bytes(fallback: u64) -> u64 {
+    let mut memsize: u64 = 0;
+    let mut len = std::mem::size_of::<u64>();
+    // SAFETY: `sysctlbyname` writes a single `u64` into `memsize` with its exact byte length.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"hw.memsize".as_ptr(),
+            (&raw mut memsize).cast::<libc::c_void>(),
+            &raw mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc == 0 && memsize > 0 {
+        memsize
+    } else {
+        fallback
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn query_host_total_ram_bytes(fallback: u64) -> u64 {
+    fallback
+}
+
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    let demo_mode = args.iter().any(|a| a == "--demo");
-    let custom_socket = args
-        .windows(2)
-        .find(|w| w[0] == "--socket")
-        .map(|w| PathBuf::from(&w[1]));
+    let (demo_mode, custom_socket) = parse_cli_args();
 
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -49,7 +90,8 @@ fn main() {
         let label = socket_path.display().to_string();
         let client: Arc<dyn FleetControl> = Arc::new(DaemonClient::new(socket_path));
         let available = SystemMemoryProbe.available_bytes();
-        let mut store = AppStore::new(48 * GIB, available);
+        let total = query_host_total_ram_bytes(available.max(16 * GIB));
+        let mut store = AppStore::new(total, available);
         match rt.block_on(client.list_devices()) {
             Ok(devices) => {
                 store.daemon_connected = true;

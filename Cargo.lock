@@ -3688,6 +3688,7 @@ dependencies = [
  "async-trait",
  "gpui",
  "gpui_platform",
+ "libc",
  "podra-core",
  "tokio",
  "tracing",

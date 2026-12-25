@@ -21,6 +21,7 @@ runtime-shaders = ["gpui_platform/runtime_shaders"]
 async-trait.workspace = true
 gpui.workspace = true
 gpui_platform = { workspace = true, features = ["font-kit"] }
+libc.workspace = true
 podra-core.workspace = true
 tokio.workspace = true
 tracing.workspace = true

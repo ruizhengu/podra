@@ -27,7 +27,8 @@ pub struct PodraWorkstation {
     rt: tokio::runtime::Handle,
     store: AppStore,
     socket_label: SharedString,
-    streams: std::collections::HashMap<DeviceId, StreamId>,
+    streams: std::collections::HashMap<DeviceId, (StreamId, QualityTier)>,
+    dark_mode_state: std::collections::HashMap<DeviceId, bool>,
 }
 
 impl PodraWorkstation {
@@ -45,31 +46,82 @@ impl PodraWorkstation {
             store: initial_store,
             socket_label: socket_label.into(),
             streams: std::collections::HashMap::new(),
+            dark_mode_state: std::collections::HashMap::new(),
+        }
+    }
+
+    /// Reconciles active [`FrameSource`] streams with `self.store.devices` asynchronously so the
+    /// GPUI main thread never blocks on I/O: attaches new devices, detaches removed ones, and
+    /// switches quality tiers on Human Takeover focus changes.
+    fn sync_streams(&mut self, cx: &mut Context<Self>) {
+        let active_ids: std::collections::HashSet<DeviceId> =
+            self.store.devices.iter().map(|d| d.id.clone()).collect();
+
+        // Detach streams for removed devices.
+        let stale: Vec<(DeviceId, StreamId)> = self
+            .streams
+            .iter()
+            .filter(|(id, _)| !active_ids.contains(*id))
+            .map(|(id, (sid, _))| (id.clone(), sid.clone()))
+            .collect();
+        for (dev_id, stream_id) in stale {
+            self.streams.remove(&dev_id);
+            self.dark_mode_state.remove(&dev_id);
+            let frame_source = Arc::clone(&self.frame_source);
+            self.rt.spawn(async move {
+                let _ = frame_source.detach(&stream_id).await;
+            });
+        }
+
+        // Attach streams for newly added devices and update quality tiers on takeover.
+        for dev in &self.store.devices {
+            let desired_quality = if matches!(dev.state, DeviceState::HumanTakeover { .. }) {
+                QualityTier::Focus1080p60
+            } else {
+                QualityTier::Grid540p15
+            };
+
+            if let Some((stream_id, current_quality)) = self.streams.get_mut(&dev.id) {
+                if *current_quality != desired_quality {
+                    *current_quality = desired_quality;
+                    let sid = stream_id.clone();
+                    let frame_source = Arc::clone(&self.frame_source);
+                    self.rt.spawn(async move {
+                        let _ = frame_source.set_quality(&sid, desired_quality).await;
+                    });
+                }
+                continue;
+            }
+
+            let target = StreamTarget::from_snapshot(dev);
+            let dev_id = dev.id.clone();
+            let frame_source = Arc::clone(&self.frame_source);
+            let rt = self.rt.clone();
+            cx.spawn(async move |this, cx| {
+                let res = rt
+                    .spawn(async move { frame_source.attach(target, desired_quality).await })
+                    .await;
+                if let Ok(Ok(handle)) = res {
+                    let _ = this.update(cx, |view, _cx| {
+                        view.streams
+                            .insert(dev_id, (handle.stream_id, desired_quality));
+                    });
+                }
+            })
+            .detach();
         }
     }
 
     pub fn start_event_loop(&mut self, cx: &mut Context<Self>) {
-        // Attach FrameSource streams for initial devices so screen clicks forward input immediately.
-        for dev in &self.store.devices {
-            if !self.streams.contains_key(&dev.id) {
-                let target = StreamTarget {
-                    device_id: dev.id.clone(),
-                    serial: dev.serial.clone(),
-                };
-                let frame_source = Arc::clone(&self.frame_source);
-                if let Ok(handle) = self
-                    .rt
-                    .block_on(frame_source.attach(target, QualityTier::Grid540p15))
-                {
-                    self.streams.insert(dev.id.clone(), handle.stream_id);
-                }
-            }
-        }
+        self.sync_streams(cx);
 
         let fleet = Arc::clone(&self.fleet);
         let rt = self.rt.clone();
         cx.spawn(async move |this, cx| {
-            let sub = rt.spawn(async move { fleet.subscribe().await }).await;
+            let fleet_for_sub = Arc::clone(&fleet);
+            let sub = rt
+                .spawn(async move { fleet_for_sub.subscribe().await })
+                .await;
             let Ok(Ok(mut rx)) = sub else {
                 return;
             };
@@ -88,190 +140,165 @@ impl PodraWorkstation {
                     Ok(fleet_event) => {
                         let updated = this.update(cx, |view, cx| {
                             view.store.apply_event(fleet_event);
+                            view.sync_streams(cx);
                             cx.notify();
                         });
                         if updated.is_err() {
                             break;
                         }
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        let fleet_for_resync = Arc::clone(&fleet);
+                        if let Ok(Ok(devices)) = rt
+                            .spawn(async move { fleet_for_resync.list_devices().await })
+                            .await
+                        {
+                            let updated = this.update(cx, |view, cx| {
+                                view.store.sync_devices(devices);
+                                view.sync_streams(cx);
+                                cx.notify();
+                            });
+                            if updated.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        let _ = this.update(cx, |view, cx| {
+                            view.store.daemon_connected = false;
+                            view.store.status_banner = Some(
+                                "Disconnected from daemon — restart `podra daemon` to reconnect"
+                                    .to_owned(),
+                            );
+                            cx.notify();
+                        });
+                        break;
+                    }
                 }
             }
         })
         .detach();
     }
 
-    fn on_clone_snapshot(&mut self, cx: &mut Context<Self>) {
+    fn run_fleet_action<F, Fut>(
+        &mut self,
+        cx: &mut Context<Self>,
+        success_banner: Option<String>,
+        action: F,
+    ) where
+        F: FnOnce(Arc<dyn FleetControl>) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<(), podra_core::PodraError>> + Send + 'static,
+    {
         let fleet = Arc::clone(&self.fleet);
         let rt = self.rt.clone();
-        let next_idx = self.store.devices.len() + 1;
         cx.spawn(async move |this, cx| {
             let res = rt
                 .spawn(async move {
-                    let agent = AgentIdentity::new(format!("Agent {next_idx}"))
-                        .with_worktree("manual-clone");
-                    fleet.acquire(AcquireRequest::ephemeral(agent)).await?;
+                    action(Arc::clone(&fleet)).await?;
                     fleet.list_devices().await
                 })
                 .await;
-            if let Ok(Ok(devices)) = res {
-                let _ = this.update(cx, |view, cx| {
-                    view.store.sync_devices(devices);
-                    view.store.status_banner = None;
-                    cx.notify();
-                });
-            } else if let Ok(Err(err)) = res {
-                let _ = this.update(cx, |view, cx| {
-                    view.store.status_banner = Some(err.to_string());
-                    cx.notify();
-                });
+            match res {
+                Ok(Ok(devices)) => {
+                    let _ = this.update(cx, |view, cx| {
+                        view.store.sync_devices(devices);
+                        view.sync_streams(cx);
+                        view.store.status_banner = success_banner;
+                        cx.notify();
+                    });
+                }
+                Ok(Err(err)) => {
+                    let _ = this.update(cx, |view, cx| {
+                        view.store.status_banner = Some(err.to_string());
+                        cx.notify();
+                    });
+                }
+                Err(_) => {}
             }
         })
         .detach();
+    }
+
+    fn on_clone_snapshot(&mut self, cx: &mut Context<Self>) {
+        let next_idx = self.store.devices.len() + 1;
+        self.run_fleet_action(cx, None, move |fleet| async move {
+            let agent =
+                AgentIdentity::new(format!("Agent {next_idx}")).with_worktree("manual-clone");
+            fleet.acquire(AcquireRequest::ephemeral(agent)).await?;
+            Ok(())
+        });
     }
 
     fn on_take_over(&mut self, device_id: DeviceId, cx: &mut Context<Self>) {
-        let fleet = Arc::clone(&self.fleet);
-        let rt = self.rt.clone();
-        cx.spawn(async move |this, cx| {
-            let res = rt
-                .spawn(async move {
-                    fleet.pause_for_human(&device_id).await?;
-                    fleet.list_devices().await
-                })
-                .await;
-            if let Ok(Ok(devices)) = res {
-                let _ = this.update(cx, |view, cx| {
-                    view.store.sync_devices(devices);
-                    view.store.status_banner = None;
-                    cx.notify();
-                });
-            } else if let Ok(Err(err)) = res {
-                let _ = this.update(cx, |view, cx| {
-                    view.store.status_banner = Some(err.to_string());
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
+        self.run_fleet_action(cx, None, move |fleet| async move {
+            fleet.pause_for_human(&device_id).await?;
+            Ok(())
+        });
     }
 
     fn on_hand_back(&mut self, device_id: DeviceId, cx: &mut Context<Self>) {
-        let fleet = Arc::clone(&self.fleet);
-        let rt = self.rt.clone();
-        cx.spawn(async move |this, cx| {
-            let res = rt
-                .spawn(async move {
-                    fleet.resume_agent(&device_id).await?;
-                    fleet.list_devices().await
-                })
-                .await;
-            if let Ok(Ok(devices)) = res {
-                let _ = this.update(cx, |view, cx| {
-                    view.store.sync_devices(devices);
-                    view.store.status_banner = None;
-                    cx.notify();
-                });
-            } else if let Ok(Err(err)) = res {
-                let _ = this.update(cx, |view, cx| {
-                    view.store.status_banner = Some(err.to_string());
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
+        self.run_fleet_action(cx, None, move |fleet| async move {
+            fleet.resume_agent(&device_id).await?;
+            Ok(())
+        });
     }
 
     fn on_save_snapshot(&mut self, device_id: DeviceId, cx: &mut Context<Self>) {
-        let fleet = Arc::clone(&self.fleet);
-        let rt = self.rt.clone();
         let snap_name = format!("human_checkpoint_{}", self.store.last_event_seq + 1);
-        cx.spawn(async move |this, cx| {
-            let snap_label = snap_name.clone();
-            let res = rt
-                .spawn(async move {
-                    fleet
-                        .snapshot(
-                            Target::Human(device_id),
-                            SnapshotOp::Save { name: snap_name },
-                        )
-                        .await?;
-                    fleet.list_devices().await
-                })
-                .await;
-            if let Ok(Ok(devices)) = res {
-                let _ = this.update(cx, |view, cx| {
-                    view.store.sync_devices(devices);
-                    view.store.status_banner = Some(format!("Saved snapshot `{snap_label}`"));
-                    cx.notify();
-                });
-            } else if let Ok(Err(err)) = res {
-                let _ = this.update(cx, |view, cx| {
-                    view.store.status_banner = Some(err.to_string());
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
+        let banner = Some(format!("Saved snapshot `{snap_name}`"));
+        self.run_fleet_action(cx, banner, move |fleet| async move {
+            fleet
+                .snapshot(
+                    Target::Human(device_id),
+                    SnapshotOp::Save { name: snap_name },
+                )
+                .await?;
+            Ok(())
+        });
     }
 
     fn on_toggle_dark_mode(&mut self, device_id: DeviceId, cx: &mut Context<Self>) {
-        let fleet = Arc::clone(&self.fleet);
-        let rt = self.rt.clone();
-        cx.spawn(async move |this, cx| {
-            let res = rt
-                .spawn(async move {
-                    fleet
-                        .exec(
-                            Target::Human(device_id),
-                            DeviceOp::SetEnv {
-                                dark_mode: Some(true),
-                                font_scale: None,
-                                locale: None,
-                                gps: None,
-                                network: None,
-                                permissions: Vec::new(),
-                            },
-                        )
-                        .await
-                })
-                .await;
-            if let Ok(Err(err)) = res {
-                let _ = this.update(cx, |view, cx| {
-                    view.store.status_banner = Some(err.to_string());
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
+        let next_dark = !self
+            .dark_mode_state
+            .get(&device_id)
+            .copied()
+            .unwrap_or(false);
+        self.dark_mode_state.insert(device_id.clone(), next_dark);
+        let banner = Some(if next_dark {
+            "Dark mode enabled".to_owned()
+        } else {
+            "Light mode enabled".to_owned()
+        });
+        self.run_fleet_action(cx, banner, move |fleet| async move {
+            fleet
+                .exec(
+                    Target::Human(device_id),
+                    DeviceOp::SetEnv {
+                        dark_mode: Some(next_dark),
+                        font_scale: None,
+                        locale: None,
+                        gps: None,
+                        network: None,
+                        permissions: Vec::new(),
+                    },
+                )
+                .await?;
+            Ok(())
+        });
     }
 
     fn on_bind_usb(&mut self, device_id: DeviceId, cx: &mut Context<Self>) {
-        let fleet = Arc::clone(&self.fleet);
-        let rt = self.rt.clone();
         let agent_num = self.store.agents.len() + 1;
-        cx.spawn(async move |this, cx| {
-            let res = rt
-                .spawn(async move {
-                    let agent =
-                        AgentIdentity::new(format!("Agent {agent_num}")).with_worktree("usb-debug");
-                    fleet.bind_agent(agent, &device_id).await?;
-                    fleet.list_devices().await
-                })
-                .await;
-            if let Ok(Ok(devices)) = res {
-                let _ = this.update(cx, |view, cx| {
-                    view.store.sync_devices(devices);
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
+        self.run_fleet_action(cx, None, move |fleet| async move {
+            let agent = AgentIdentity::new(format!("Agent {agent_num}")).with_worktree("usb-debug");
+            fleet.bind_agent(agent, &device_id).await?;
+            Ok(())
+        });
     }
 
     fn on_screen_tap(&mut self, device_id: DeviceId, x_norm: f32, y_norm: f32) {
-        if let Some(stream_id) = self.streams.get(&device_id).cloned() {
+        if let Some((stream_id, _)) = self.streams.get(&device_id) {
+            let stream_id = stream_id.clone();
             let frame_source = Arc::clone(&self.frame_source);
             self.rt.spawn(async move {
                 let _ = frame_source
@@ -471,12 +498,12 @@ impl PodraWorkstation {
         let dark_device_id = dev.id.clone();
         let snap_device_id = dev.id.clone();
 
-        let screen_caption = if is_takeover {
-            "2FA Verification — Direct Input Active"
-        } else if dev.name.contains("#1") {
-            "Auth Flow · Live H.264 Viewport"
-        } else {
-            "Checkout Flow · Live H.264 Viewport"
+        let screen_caption = match &dev.state {
+            DeviceState::HumanTakeover { .. } => "Human Takeover · Direct Input Active".to_owned(),
+            DeviceState::AgentBound { agent, .. } => {
+                format!("{} · {}", agent.name, dev.serial)
+            }
+            DeviceState::Idle => format!("Idle · {}", dev.serial),
         };
 
         let tile_width = if is_takeover { px(276.0) } else { px(244.0) };

@@ -134,6 +134,7 @@ impl AppStore {
                 active,
                 agent,
                 since_ms,
+                takeover_id,
             } => {
                 if active {
                     self.selected_device = Some(device_id.clone());
@@ -148,6 +149,7 @@ impl AppStore {
                             paused_lease_id: lease_id,
                             agent: agent.unwrap_or(bound_agent),
                             since_ms: since_ms.unwrap_or(0),
+                            takeover_id: takeover_id.unwrap_or(0),
                         };
                     }
                 } else {

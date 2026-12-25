@@ -3,12 +3,13 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use podra_core::{DeviceId, PodraError};
+use podra_core::PodraError;
 use tokio::process::Command;
 use tokio::sync::watch;
 
 use crate::video::{
     FrameSource, FrameStreamHandle, InputEvent, QualityTier, StreamId, StreamTarget, VideoFrame,
+    lock_unpoisoned,
 };
 
 const SCRCPY_CONTROL_TYPE_INJECT_KEYCODE: u8 = 0;
@@ -49,7 +50,6 @@ fn dirs_fallback_podra_dir() -> PathBuf {
 }
 
 struct ActiveScrcpyStream {
-    device_id: DeviceId,
     serial: String,
     quality: QualityTier,
     _tx: watch::Sender<Option<VideoFrame>>,
@@ -199,6 +199,21 @@ fn encode_key_packet(action: u8, keycode: u32) -> Vec<u8> {
     pkt
 }
 
+fn shell_quote_adb_text(text: &str) -> String {
+    let space_escaped = text.replace(' ', "%s");
+    let mut quoted = String::with_capacity(space_escaped.len() + 2);
+    quoted.push('\'');
+    for ch in space_escaped.chars() {
+        if ch == '\'' {
+            quoted.push_str("'\\''");
+        } else {
+            quoted.push(ch);
+        }
+    }
+    quoted.push('\'');
+    quoted
+}
+
 #[async_trait]
 impl FrameSource for ScrcpyFrameSource {
     async fn attach(
@@ -208,18 +223,14 @@ impl FrameSource for ScrcpyFrameSource {
     ) -> Result<FrameStreamHandle, PodraError> {
         let stream_id = StreamId::generate();
         let (tx, rx) = watch::channel(None);
-        self.streams
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(
-                stream_id.clone(),
-                ActiveScrcpyStream {
-                    device_id: target.device_id.clone(),
-                    serial: target.serial,
-                    quality,
-                    _tx: tx,
-                },
-            );
+        lock_unpoisoned(&self.streams).insert(
+            stream_id.clone(),
+            ActiveScrcpyStream {
+                serial: target.serial,
+                quality,
+                _tx: tx,
+            },
+        );
         Ok(FrameStreamHandle {
             stream_id,
             device_id: target.device_id,
@@ -233,10 +244,7 @@ impl FrameSource for ScrcpyFrameSource {
         stream_id: &StreamId,
         quality: QualityTier,
     ) -> Result<(), PodraError> {
-        let mut guard = self
-            .streams
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = lock_unpoisoned(&self.streams);
         let entry = guard
             .get_mut(stream_id)
             .ok_or_else(|| PodraError::Transport {
@@ -244,16 +252,12 @@ impl FrameSource for ScrcpyFrameSource {
             })?;
         // Quality change pins the previous frame in `entry._tx` until new stream keyframe decodes.
         entry.quality = quality;
-        let _ = &entry.device_id;
         Ok(())
     }
 
     async fn send_input(&self, stream_id: &StreamId, event: InputEvent) -> Result<(), PodraError> {
         let serial = {
-            let guard = self
-                .streams
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let guard = lock_unpoisoned(&self.streams);
             guard
                 .get(stream_id)
                 .map(|s| s.serial.clone())
@@ -265,7 +269,7 @@ impl FrameSource for ScrcpyFrameSource {
         // Always encode packet to validate geometry; dispatch via ADB fallback when direct
         // control socket isn't open yet.
         let _packets = encode_scrcpy_control_packet(&event);
-        match event {
+        let adb_args: Option<Vec<String>> = match event {
             InputEvent::TouchDown {
                 x_norm,
                 y_norm,
@@ -274,49 +278,56 @@ impl FrameSource for ScrcpyFrameSource {
             } => {
                 let x = (x_norm.clamp(0.0, 1.0) * screen_width as f32).round() as i32;
                 let y = (y_norm.clamp(0.0, 1.0) * screen_height as f32).round() as i32;
-                let _ = Command::new(&self.config.adb_bin)
-                    .args([
-                        "-s",
-                        &serial,
-                        "shell",
-                        "input",
-                        "tap",
-                        &x.to_string(),
-                        &y.to_string(),
-                    ])
-                    .output()
-                    .await;
+                Some(vec![
+                    "-s".to_owned(),
+                    serial,
+                    "shell".to_owned(),
+                    "input".to_owned(),
+                    "tap".to_owned(),
+                    x.to_string(),
+                    y.to_string(),
+                ])
             }
-            InputEvent::KeyPress { android_keycode } => {
-                let _ = Command::new(&self.config.adb_bin)
-                    .args([
-                        "-s",
-                        &serial,
-                        "shell",
-                        "input",
-                        "keyevent",
-                        &android_keycode.to_string(),
-                    ])
-                    .output()
-                    .await;
+            InputEvent::KeyPress { android_keycode } => Some(vec![
+                "-s".to_owned(),
+                serial,
+                "shell".to_owned(),
+                "input".to_owned(),
+                "keyevent".to_owned(),
+                android_keycode.to_string(),
+            ]),
+            InputEvent::Text { text } => Some(vec![
+                "-s".to_owned(),
+                serial,
+                "shell".to_owned(),
+                "input".to_owned(),
+                "text".to_owned(),
+                shell_quote_adb_text(&text),
+            ]),
+            InputEvent::TouchMove { .. } | InputEvent::TouchUp { .. } => None,
+        };
+
+        if let Some(args) = adb_args {
+            let out = Command::new(&self.config.adb_bin)
+                .args(&args)
+                .kill_on_drop(true)
+                .output()
+                .await
+                .map_err(|err| PodraError::Transport {
+                    message: format!("failed to run adb input command: {err}"),
+                })?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                return Err(PodraError::Transport {
+                    message: format!("adb input command failed: {}", stderr.trim()),
+                });
             }
-            InputEvent::Text { text } => {
-                let sanitized = text.replace(' ', "%s");
-                let _ = Command::new(&self.config.adb_bin)
-                    .args(["-s", &serial, "shell", "input", "text", &sanitized])
-                    .output()
-                    .await;
-            }
-            InputEvent::TouchMove { .. } | InputEvent::TouchUp { .. } => {}
         }
         Ok(())
     }
 
     async fn detach(&self, stream_id: &StreamId) -> Result<(), PodraError> {
-        self.streams
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(stream_id);
+        lock_unpoisoned(&self.streams).remove(stream_id);
         Ok(())
     }
 }

@@ -132,6 +132,8 @@ async fn frame_source_mailbox_backpressure_quality_pin_and_input_routing() {
             StreamTarget {
                 device_id: DeviceId::new("emu-1"),
                 serial: "emulator-5554".to_owned(),
+                console_port: Some(5554),
+                grpc_port: Some(8554),
             },
             QualityTier::Grid540p15,
         )

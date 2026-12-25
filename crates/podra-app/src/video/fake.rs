@@ -2,15 +2,15 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use podra_core::{DeviceId, PodraError};
+use podra_core::PodraError;
 use tokio::sync::watch;
 
 use crate::video::{
     FrameSource, FrameStreamHandle, InputEvent, QualityTier, StreamId, StreamTarget, VideoFrame,
+    lock_unpoisoned,
 };
 
 struct FakeStreamEntry {
-    device_id: DeviceId,
     quality: QualityTier,
     tx: watch::Sender<Option<VideoFrame>>,
     next_seq: u64,
@@ -36,10 +36,7 @@ impl FakeFrameSource {
         width: u32,
         height: u32,
     ) -> Result<u64, PodraError> {
-        let mut guard = self
-            .streams
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = lock_unpoisoned(&self.streams);
         let entry = guard
             .get_mut(stream_id)
             .ok_or_else(|| PodraError::Transport {
@@ -61,25 +58,17 @@ impl FakeFrameSource {
     /// Returns all input events forwarded through this adapter (useful for tests).
     #[must_use]
     pub fn recorded_inputs(&self) -> Vec<(StreamId, InputEvent)> {
-        self.recorded_inputs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        lock_unpoisoned(&self.recorded_inputs).clone()
     }
 
     #[must_use]
     pub fn active_stream_count(&self) -> usize {
-        self.streams
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .len()
+        lock_unpoisoned(&self.streams).len()
     }
 
     #[must_use]
     pub fn stream_quality(&self, stream_id: &StreamId) -> Option<QualityTier> {
-        self.streams
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        lock_unpoisoned(&self.streams)
             .get(stream_id)
             .map(|e| e.quality)
     }
@@ -100,18 +89,14 @@ impl FrameSource for FakeFrameSource {
             rgba: vec![0x11u8; 4].into(),
         }));
 
-        self.streams
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(
-                stream_id.clone(),
-                FakeStreamEntry {
-                    device_id: target.device_id.clone(),
-                    quality,
-                    tx,
-                    next_seq: 1,
-                },
-            );
+        lock_unpoisoned(&self.streams).insert(
+            stream_id.clone(),
+            FakeStreamEntry {
+                quality,
+                tx,
+                next_seq: 1,
+            },
+        );
 
         Ok(FrameStreamHandle {
             stream_id,
@@ -126,10 +111,7 @@ impl FrameSource for FakeFrameSource {
         stream_id: &StreamId,
         quality: QualityTier,
     ) -> Result<(), PodraError> {
-        let mut guard = self
-            .streams
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = lock_unpoisoned(&self.streams);
         let entry = guard
             .get_mut(stream_id)
             .ok_or_else(|| PodraError::Transport {
@@ -137,33 +119,22 @@ impl FrameSource for FakeFrameSource {
             })?;
         // Notice: last decoded frame remains pinned in `entry.tx` across quality switches!
         entry.quality = quality;
-        let _ = &entry.device_id;
         Ok(())
     }
 
     async fn send_input(&self, stream_id: &StreamId, event: InputEvent) -> Result<(), PodraError> {
-        let exists = self
-            .streams
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains_key(stream_id);
+        let exists = lock_unpoisoned(&self.streams).contains_key(stream_id);
         if !exists {
             return Err(PodraError::Transport {
                 message: format!("cannot forward input to detached stream `{stream_id}`"),
             });
         }
-        self.recorded_inputs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push((stream_id.clone(), event));
+        lock_unpoisoned(&self.recorded_inputs).push((stream_id.clone(), event));
         Ok(())
     }
 
     async fn detach(&self, stream_id: &StreamId) -> Result<(), PodraError> {
-        self.streams
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(stream_id);
+        lock_unpoisoned(&self.streams).remove(stream_id);
         Ok(())
     }
 }

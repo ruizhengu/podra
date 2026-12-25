@@ -2,15 +2,21 @@ mod fake;
 mod scrcpy;
 
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_trait::async_trait;
-use podra_core::{DeviceId, PodraError};
+use podra_core::{DeviceId, DeviceSnapshot, PodraError};
 use tokio::sync::watch;
 use uuid::Uuid;
 
 pub use fake::FakeFrameSource;
 pub use scrcpy::{ScrcpyConfig, ScrcpyFrameSource, encode_scrcpy_control_packet};
+
+pub(super) fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// Unique identifier for an active live video/input stream.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -34,11 +40,25 @@ impl fmt::Display for StreamId {
     }
 }
 
-/// Identifies a live device stream target.
+/// Identifies a live device stream target (compatible with both `scrcpy` and emulator gRPC).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamTarget {
     pub device_id: DeviceId,
     pub serial: String,
+    pub console_port: Option<u16>,
+    pub grpc_port: Option<u16>,
+}
+
+impl StreamTarget {
+    #[must_use]
+    pub fn from_snapshot(dev: &DeviceSnapshot) -> Self {
+        Self {
+            device_id: dev.id.clone(),
+            serial: dev.serial.clone(),
+            console_port: dev.console_port,
+            grpc_port: dev.grpc_port,
+        }
+    }
 }
 
 /// Streaming quality tier (grid overview vs focused Human Takeover).
