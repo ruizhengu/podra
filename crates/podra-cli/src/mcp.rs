@@ -1,5 +1,5 @@
-use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use podra_core::{
     AcquireRequest, AgentIdentity, DeviceKind, DeviceOp, DeviceOpResult, DeviceSpec, FleetControl,
@@ -8,12 +8,18 @@ use podra_core::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 const MAX_MCP_LINE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_CONCURRENT_MCP_REQUESTS: usize = 64;
+
+const ERR_PARSE: i32 = -32700;
+const ERR_INVALID_REQUEST: i32 = -32600;
+const ERR_METHOD_NOT_FOUND: i32 = -32601;
+const ERR_INVALID_PARAMS: i32 = -32602;
 
 /// Configuration for a stateful `podra mcp` stdio session.
 #[derive(Debug, Clone, Default)]
@@ -38,7 +44,8 @@ pub struct McpServer {
 struct SessionState {
     agent: AgentIdentity,
     default_lease: Option<LeaseId>,
-    owned_leases: HashSet<LeaseId>,
+    owned_leases: BTreeSet<LeaseId>,
+    closing: bool,
 }
 
 impl SessionState {
@@ -55,7 +62,8 @@ impl SessionState {
         Self {
             agent: agent.normalized(),
             default_lease: None,
-            owned_leases: HashSet::new(),
+            owned_leases: BTreeSet::new(),
+            closing: false,
         }
     }
 
@@ -84,18 +92,29 @@ impl SessionState {
 
     fn resolve_lease(&self, explicit: Option<&str>) -> Result<LeaseId, PodraError> {
         if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
-            return Ok(LeaseId::new(raw));
+            let lease_id = LeaseId::new(raw);
+            if !self.owned_leases.contains(&lease_id) {
+                return Err(PodraError::InvalidLease { lease_id });
+            }
+            return Ok(lease_id);
         }
         self.default_lease
             .clone()
-            .ok_or_else(|| PodraError::InvalidLease {
-                lease_id: LeaseId::new("<none: call device_acquire first or pass lease_id>"),
+            .ok_or_else(|| PodraError::Protocol {
+                message: "no active lease in this MCP session; call device_acquire first"
+                    .to_owned(),
             })
     }
 
-    fn record_lease(&mut self, lease_id: LeaseId) {
+    /// Records `lease_id` if the session is still open; returns `false` if the session is already
+    /// closing so the caller can immediately release the newly acquired lease.
+    fn record_lease(&mut self, lease_id: LeaseId) -> bool {
+        if self.closing {
+            return false;
+        }
         self.owned_leases.insert(lease_id.clone());
         self.default_lease = Some(lease_id);
+        true
     }
 
     fn forget_lease(&mut self, lease_id: &LeaseId) {
@@ -105,21 +124,39 @@ impl SessionState {
         }
     }
 
-    fn drain_owned_leases(&mut self) -> Vec<LeaseId> {
+    fn begin_close_and_drain(&mut self) -> Vec<LeaseId> {
+        self.closing = true;
         self.default_lease = None;
-        self.owned_leases.drain().collect()
+        std::mem::take(&mut self.owned_leases).into_iter().collect()
     }
+}
+
+fn lock_session(session: &Mutex<SessionState>) -> MutexGuard<'_, SessionState> {
+    session
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 #[derive(Debug, Deserialize)]
 struct JsonRpcRequest {
     #[serde(default)]
     jsonrpc: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_present_option")]
     id: Option<Value>,
     method: String,
     #[serde(default)]
     params: Value,
+}
+
+fn deserialize_present_option<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Value::deserialize(deserializer)?))
+}
+
+fn is_valid_jsonrpc_id(id: &Value) -> bool {
+    matches!(id, Value::String(_) | Value::Number(_))
 }
 
 #[derive(Debug, Serialize)]
@@ -170,9 +207,9 @@ impl McpServer {
         Self { fleet, config }
     }
 
-    /// Runs the JSON-RPC 2.0 MCP loop until `reader` reaches EOF, releasing any session-owned
-    /// leases cleanly on disconnect.
-    pub async fn serve<R, W>(self, mut reader: R, writer: W) -> Result<(), PodraError>
+    /// Runs the JSON-RPC 2.0 MCP loop until `reader` reaches EOF or errors, unconditionally
+    /// cancelling in-flight handlers and releasing any session-owned leases on exit.
+    pub async fn serve<R, W>(self, reader: R, writer: W) -> Result<(), PodraError>
     where
         R: AsyncBufRead + Unpin,
         W: AsyncWrite + Unpin + Send + 'static,
@@ -180,15 +217,70 @@ impl McpServer {
         let writer = Arc::new(AsyncMutex::new(writer));
         let session = Arc::new(Mutex::new(SessionState::new(&self.config)));
         let override_name = Arc::new(self.config.agent_name_override.clone());
+        let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_MCP_REQUESTS));
         let mut tasks = JoinSet::new();
 
-        let mut line = String::new();
-        loop {
-            line.clear();
-            let bytes_read = read_bounded_line(&mut reader, &mut line).await?;
-            if bytes_read == 0 {
-                break;
+        let loop_res = self
+            .serve_loop(
+                reader,
+                &writer,
+                &session,
+                &override_name,
+                &permits,
+                &mut tasks,
+            )
+            .await;
+
+        // Mark session closing before aborting in-flight handlers so any concurrent acquire that
+        // finishes racing shutdown immediately releases its lease instead of leaking it.
+        let owned = lock_session(&session).begin_close_and_drain();
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
+        let late_owned = lock_session(&session).begin_close_and_drain();
+
+        for lease_id in owned.into_iter().chain(late_owned) {
+            match self.fleet.release(&lease_id).await {
+                Ok(()) | Err(PodraError::InvalidLease { .. }) => {}
+                Err(PodraError::PausedByHuman { device_id, .. }) => {
+                    tracing::warn!(
+                        %lease_id,
+                        %device_id,
+                        "MCP session disconnected while device is in HumanTakeover; deferring lease release to human"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        %lease_id,
+                        error = %err,
+                        "failed to release MCP session lease on disconnect"
+                    );
+                }
             }
+        }
+
+        loop_res
+    }
+
+    async fn serve_loop<R, W>(
+        &self,
+        mut reader: R,
+        writer: &Arc<AsyncMutex<W>>,
+        session: &Arc<Mutex<SessionState>>,
+        override_name: &Arc<Option<String>>,
+        permits: &Arc<Semaphore>,
+        tasks: &mut JoinSet<()>,
+    ) -> Result<(), PodraError>
+    where
+        R: AsyncBufRead + Unpin,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        loop {
+            // Reap completed handler tasks so long-lived sessions do not accumulate JoinHandles.
+            while tasks.try_join_next().is_some() {}
+
+            let Some(line) = read_bounded_line(&mut reader).await? else {
+                break;
+            };
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
@@ -199,26 +291,24 @@ impl McpServer {
                 Err(err) => {
                     let resp = JsonRpcResponse::err(
                         Value::Null,
-                        -32700,
+                        ERR_PARSE,
                         format!("parse error: {err}"),
                         None,
                     );
-                    write_json_line(&writer, &resp).await?;
+                    write_json_line(writer, &resp).await?;
                     continue;
                 }
             };
 
-            if let Some(ref version) = req.jsonrpc
-                && version != "2.0"
-            {
-                if let Some(id) = req.id {
+            if req.jsonrpc.as_deref() != Some("2.0") {
+                if let Some(id) = req.id.filter(is_valid_jsonrpc_id) {
                     let resp = JsonRpcResponse::err(
                         id,
-                        -32600,
-                        format!("unsupported jsonrpc version `{version}`"),
+                        ERR_INVALID_REQUEST,
+                        "jsonrpc must be \"2.0\"",
                         None,
                     );
-                    write_json_line(&writer, &resp).await?;
+                    write_json_line(writer, &resp).await?;
                 }
                 continue;
             }
@@ -227,39 +317,40 @@ impl McpServer {
             let Some(id) = req.id else {
                 continue;
             };
+            if !is_valid_jsonrpc_id(&id) {
+                let resp = JsonRpcResponse::err(
+                    Value::Null,
+                    ERR_INVALID_REQUEST,
+                    "jsonrpc `id` must be a string or number",
+                    None,
+                );
+                write_json_line(writer, &resp).await?;
+                continue;
+            }
 
             // Handle `initialize` inline so immediately pipelined `tools/call` requests
             // always observe the captured `clientInfo` attribution.
             if req.method == "initialize" {
                 let response =
-                    handle_initialize(&session, override_name.as_deref(), id, &req.params);
-                write_json_line(&writer, &response).await?;
+                    handle_initialize(session, override_name.as_deref(), id, &req.params);
+                write_json_line(writer, &response).await?;
                 continue;
             }
 
+            let Ok(permit) = Arc::clone(permits).acquire_owned().await else {
+                break;
+            };
             let fleet = Arc::clone(&self.fleet);
-            let session = Arc::clone(&session);
-            let writer_clone = Arc::clone(&writer);
+            let session = Arc::clone(session);
+            let writer_clone = Arc::clone(writer);
             let method = req.method;
             let params = req.params;
 
             tasks.spawn(async move {
+                let _permit = permit;
                 let response = dispatch_request(&fleet, &session, id, &method, params).await;
                 let _ = write_json_line(&writer_clone, &response).await;
             });
-        }
-
-        // Cancel any still-parked in-flight handlers on EOF so cleanup does not stall.
-        tasks.abort_all();
-        while tasks.join_next().await.is_some() {}
-
-        // Release every lease acquired by this session on disconnect.
-        let owned = session
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .drain_owned_leases();
-        for lease_id in owned {
-            let _ = self.fleet.release(&lease_id).await;
         }
 
         Ok(())
@@ -268,10 +359,8 @@ impl McpServer {
 
 async fn read_bounded_line<R: AsyncBufRead + Unpin>(
     reader: &mut R,
-    out: &mut String,
-) -> Result<usize, PodraError> {
+) -> Result<Option<String>, PodraError> {
     let mut buf = Vec::new();
-    let mut total = 0usize;
     loop {
         let available = reader
             .fill_buf()
@@ -282,38 +371,31 @@ async fn read_bounded_line<R: AsyncBufRead + Unpin>(
         if available.is_empty() {
             break;
         }
-        if let Some(newline_pos) = available.iter().position(|&b| b == b'\n') {
-            let take = newline_pos + 1;
-            if total + take > MAX_MCP_LINE_BYTES {
-                return Err(PodraError::Protocol {
-                    message: format!("MCP message exceeded {MAX_MCP_LINE_BYTES} byte limit"),
-                });
-            }
-            buf.extend_from_slice(&available[..take]);
-            reader.consume(take);
-            total += take;
-            break;
-        }
-        let len = available.len();
-        if total + len > MAX_MCP_LINE_BYTES {
+        let (take, found_newline) = match available.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (available.len(), false),
+        };
+        if buf.len().saturating_add(take) > MAX_MCP_LINE_BYTES {
             return Err(PodraError::Protocol {
                 message: format!("MCP message exceeded {MAX_MCP_LINE_BYTES} byte limit"),
             });
         }
-        buf.extend_from_slice(available);
-        reader.consume(len);
-        total += len;
+        buf.extend_from_slice(&available[..take]);
+        reader.consume(take);
+        if found_newline {
+            break;
+        }
     }
 
     if buf.is_empty() {
-        return Ok(0);
+        return Ok(None);
     }
 
-    let decoded = String::from_utf8(buf).map_err(|err| PodraError::Protocol {
-        message: format!("invalid UTF-8 on MCP stdin: {err}"),
-    })?;
-    out.push_str(&decoded);
-    Ok(total)
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|err| PodraError::Protocol {
+            message: format!("invalid UTF-8 on MCP stdin: {err}"),
+        })
 }
 
 async fn write_json_line<W: AsyncWrite + Unpin>(
@@ -347,10 +429,7 @@ fn handle_initialize(
         && let Some(name) = client_info.get("name").and_then(Value::as_str)
     {
         let version = client_info.get("version").and_then(Value::as_str);
-        session
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .apply_client_info(name, version, agent_name_override);
+        lock_session(session).apply_client_info(name, version, agent_name_override);
     }
     JsonRpcResponse::ok(
         id,
@@ -381,7 +460,12 @@ async fn dispatch_request(
         "tools/list" => JsonRpcResponse::ok(id, json!({ "tools": tool_definitions() })),
         "tools/call" => {
             let Some(name) = params.get("name").and_then(Value::as_str) else {
-                return JsonRpcResponse::err(id, -32602, "missing required `name` parameter", None);
+                return JsonRpcResponse::err(
+                    id,
+                    ERR_INVALID_PARAMS,
+                    "missing required `name` parameter",
+                    None,
+                );
             };
             let arguments = params
                 .get("arguments")
@@ -393,7 +477,12 @@ async fn dispatch_request(
                 Err(err) => JsonRpcResponse::ok(id, tool_error_result(&err)),
             }
         }
-        other => JsonRpcResponse::err(id, -32601, format!("method not found: `{other}`"), None),
+        other => JsonRpcResponse::err(
+            id,
+            ERR_METHOD_NOT_FOUND,
+            format!("method not found: `{other}`"),
+            None,
+        ),
     }
 }
 
@@ -429,6 +518,36 @@ fn tool_error_result(err: &PodraError) -> Value {
     })
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmptyArgs {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LeaseOnlyArgs {
+    #[serde(default)]
+    lease_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SnapshotNameArgs {
+    #[serde(default)]
+    lease_id: Option<String>,
+    name: String,
+}
+
+async fn exec_leased(
+    fleet: &Arc<dyn FleetControl>,
+    session: &Arc<Mutex<SessionState>>,
+    lease_id: Option<&str>,
+    op: DeviceOp,
+) -> Result<Value, PodraError> {
+    let lease_id = resolve_session_lease(session, lease_id)?;
+    let res = fleet.exec(Target::Lease(lease_id), op).await?;
+    format_device_op_result(res)
+}
+
 async fn call_tool(
     fleet: &Arc<dyn FleetControl>,
     session: &Arc<Mutex<SessionState>>,
@@ -437,11 +556,13 @@ async fn call_tool(
 ) -> Result<Value, PodraError> {
     match name {
         "device_list" => {
+            let _: EmptyArgs = parse_args(name, args)?;
             let devices = fleet.list_devices().await?;
             tool_text_result(&devices)
         }
         "device_acquire" => {
             #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
             struct AcquireArgs {
                 #[serde(default)]
                 kind: Option<DeviceKind>,
@@ -457,11 +578,7 @@ async fn call_tool(
                 ttl_secs: Option<u64>,
             }
             let parsed: AcquireArgs = parse_args(name, args)?;
-            let agent = session
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .agent
-                .clone();
+            let agent = lock_session(session).agent.clone();
 
             let lease = fleet
                 .acquire(AcquireRequest {
@@ -477,36 +594,24 @@ async fn call_tool(
                 })
                 .await?;
 
-            session
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .record_lease(lease.id.clone());
+            if !lock_session(session).record_lease(lease.id.clone()) {
+                let _ = fleet.release(&lease.id).await;
+                return Err(PodraError::Transport {
+                    message: "MCP session closed while acquiring device".to_owned(),
+                });
+            }
 
             tool_text_result(&lease)
         }
         "device_release" => {
-            #[derive(Deserialize)]
-            struct ReleaseArgs {
-                #[serde(default)]
-                lease_id: Option<String>,
-            }
-            let parsed: ReleaseArgs = parse_args(name, args)?;
+            let parsed: LeaseOnlyArgs = parse_args(name, args)?;
             let lease_id = resolve_session_lease(session, parsed.lease_id.as_deref())?;
             fleet.release(&lease_id).await?;
-            session
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .forget_lease(&lease_id);
+            lock_session(session).forget_lease(&lease_id);
             tool_text_result(&json!({ "released": lease_id }))
         }
         "snapshot_save" => {
-            #[derive(Deserialize)]
-            struct SnapshotSaveArgs {
-                #[serde(default)]
-                lease_id: Option<String>,
-                name: String,
-            }
-            let parsed: SnapshotSaveArgs = parse_args(name, args)?;
+            let parsed: SnapshotNameArgs = parse_args(name, args)?;
             let lease_id = resolve_session_lease(session, parsed.lease_id.as_deref())?;
             let info = fleet
                 .snapshot(
@@ -517,13 +622,7 @@ async fn call_tool(
             tool_text_result(&info)
         }
         "snapshot_restore" => {
-            #[derive(Deserialize)]
-            struct SnapshotRestoreArgs {
-                #[serde(default)]
-                lease_id: Option<String>,
-                name: String,
-            }
-            let parsed: SnapshotRestoreArgs = parse_args(name, args)?;
+            let parsed: SnapshotNameArgs = parse_args(name, args)?;
             let lease_id = resolve_session_lease(session, parsed.lease_id.as_deref())?;
             let info = fleet
                 .snapshot(
@@ -534,11 +633,6 @@ async fn call_tool(
             tool_text_result(&info)
         }
         "snapshot_list" => {
-            #[derive(Deserialize)]
-            struct LeaseOnlyArgs {
-                #[serde(default)]
-                lease_id: Option<String>,
-            }
             let parsed: LeaseOnlyArgs = parse_args(name, args)?;
             let lease_id = resolve_session_lease(session, parsed.lease_id.as_deref())?;
             let info = fleet
@@ -548,61 +642,62 @@ async fn call_tool(
         }
         "app_install" => {
             #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
             struct AppInstallArgs {
                 #[serde(default)]
                 lease_id: Option<String>,
                 apk_path: String,
             }
             let parsed: AppInstallArgs = parse_args(name, args)?;
-            let lease_id = resolve_session_lease(session, parsed.lease_id.as_deref())?;
-            let res = fleet
-                .exec(
-                    Target::Lease(lease_id),
-                    DeviceOp::AppInstall {
-                        apk_path: parsed.apk_path,
-                    },
-                )
-                .await?;
-            format_device_op_result(res)
+            exec_leased(
+                fleet,
+                session,
+                parsed.lease_id.as_deref(),
+                DeviceOp::AppInstall {
+                    apk_path: parsed.apk_path,
+                },
+            )
+            .await
         }
         "app_clear_data" => {
             #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
             struct AppClearArgs {
                 #[serde(default)]
                 lease_id: Option<String>,
                 package: String,
             }
             let parsed: AppClearArgs = parse_args(name, args)?;
-            let lease_id = resolve_session_lease(session, parsed.lease_id.as_deref())?;
-            let res = fleet
-                .exec(
-                    Target::Lease(lease_id),
-                    DeviceOp::AppClearData {
-                        package: parsed.package,
-                    },
-                )
-                .await?;
-            format_device_op_result(res)
+            exec_leased(
+                fleet,
+                session,
+                parsed.lease_id.as_deref(),
+                DeviceOp::AppClearData {
+                    package: parsed.package,
+                },
+            )
+            .await
         }
         "open_deep_link" => {
             #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
             struct DeepLinkArgs {
                 #[serde(default)]
                 lease_id: Option<String>,
                 uri: String,
             }
             let parsed: DeepLinkArgs = parse_args(name, args)?;
-            let lease_id = resolve_session_lease(session, parsed.lease_id.as_deref())?;
-            let res = fleet
-                .exec(
-                    Target::Lease(lease_id),
-                    DeviceOp::OpenDeepLink { uri: parsed.uri },
-                )
-                .await?;
-            format_device_op_result(res)
+            exec_leased(
+                fleet,
+                session,
+                parsed.lease_id.as_deref(),
+                DeviceOp::OpenDeepLink { uri: parsed.uri },
+            )
+            .await
         }
         "device_set_env" => {
             #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
             struct SetEnvArgs {
                 #[serde(default)]
                 lease_id: Option<String>,
@@ -633,24 +728,24 @@ async fn call_tool(
                     });
                 }
             };
-            let lease_id = resolve_session_lease(session, parsed.lease_id.as_deref())?;
-            let res = fleet
-                .exec(
-                    Target::Lease(lease_id),
-                    DeviceOp::SetEnv {
-                        dark_mode: parsed.dark_mode,
-                        font_scale: parsed.font_scale,
-                        locale: parsed.locale,
-                        gps,
-                        network: parsed.network,
-                        permissions: parsed.permissions,
-                    },
-                )
-                .await?;
-            format_device_op_result(res)
+            exec_leased(
+                fleet,
+                session,
+                parsed.lease_id.as_deref(),
+                DeviceOp::SetEnv {
+                    dark_mode: parsed.dark_mode,
+                    font_scale: parsed.font_scale,
+                    locale: parsed.locale,
+                    gps,
+                    network: parsed.network,
+                    permissions: parsed.permissions,
+                },
+            )
+            .await
         }
         "logs_errors" => {
             #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
             struct LogsArgs {
                 #[serde(default)]
                 lease_id: Option<String>,
@@ -660,43 +755,30 @@ async fn call_tool(
                 package: Option<String>,
             }
             let parsed: LogsArgs = parse_args(name, args)?;
-            let lease_id = resolve_session_lease(session, parsed.lease_id.as_deref())?;
-            let res = fleet
-                .exec(
-                    Target::Lease(lease_id),
-                    DeviceOp::LogsErrors {
-                        since_ms: parsed.since_ms,
-                        package: parsed.package,
-                    },
-                )
-                .await?;
-            format_device_op_result(res)
+            exec_leased(
+                fleet,
+                session,
+                parsed.lease_id.as_deref(),
+                DeviceOp::LogsErrors {
+                    since_ms: parsed.since_ms,
+                    package: parsed.package,
+                },
+            )
+            .await
         }
         "screenshot" => {
-            #[derive(Deserialize)]
-            struct LeaseOnlyArgs {
-                #[serde(default)]
-                lease_id: Option<String>,
-            }
             let parsed: LeaseOnlyArgs = parse_args(name, args)?;
-            let lease_id = resolve_session_lease(session, parsed.lease_id.as_deref())?;
-            let res = fleet
-                .exec(Target::Lease(lease_id), DeviceOp::Screenshot)
-                .await?;
-            format_device_op_result(res)
+            exec_leased(
+                fleet,
+                session,
+                parsed.lease_id.as_deref(),
+                DeviceOp::Screenshot,
+            )
+            .await
         }
         "ui_tree" => {
-            #[derive(Deserialize)]
-            struct LeaseOnlyArgs {
-                #[serde(default)]
-                lease_id: Option<String>,
-            }
             let parsed: LeaseOnlyArgs = parse_args(name, args)?;
-            let lease_id = resolve_session_lease(session, parsed.lease_id.as_deref())?;
-            let res = fleet
-                .exec(Target::Lease(lease_id), DeviceOp::UiTree)
-                .await?;
-            format_device_op_result(res)
+            exec_leased(fleet, session, parsed.lease_id.as_deref(), DeviceOp::UiTree).await
         }
         unknown => Err(PodraError::Protocol {
             message: format!("unknown MCP tool `{unknown}`"),
@@ -727,10 +809,7 @@ fn resolve_session_lease(
     session: &Arc<Mutex<SessionState>>,
     explicit: Option<&str>,
 ) -> Result<LeaseId, PodraError> {
-    session
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .resolve_lease(explicit)
+    lock_session(session).resolve_lease(explicit)
 }
 
 fn parse_args<T: for<'de> Deserialize<'de>>(tool: &str, args: Value) -> Result<T, PodraError> {

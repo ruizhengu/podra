@@ -496,3 +496,125 @@ async fn mcp_binary_subprocess_end_to_end_over_daemon_socket() {
 
     daemon.shutdown().await.expect("shutdown daemon");
 }
+
+#[tokio::test]
+async fn mcp_blocks_foreign_lease_and_preserves_human_takeover_on_disconnect() {
+    let backend = Arc::new(FakeDeviceBackend::new());
+    let fleet = Arc::new(Fleet::with_memory_probe(
+        backend,
+        FleetConfig::default(),
+        Arc::new(FakeMemoryProbe::new(16 * GIB)),
+    ));
+
+    // Another agent already holds a lease on the fleet.
+    let foreign_lease = fleet
+        .acquire(podra_core::AcquireRequest {
+            agent: podra_core::AgentIdentity::new("other-agent"),
+            spec: podra_core::DeviceSpec::default(),
+            ephemeral: true,
+            ttl_ms: None,
+        })
+        .await
+        .expect("foreign acquire");
+
+    let (mut client_in, server_in) = tokio::io::duplex(64 * 1024);
+    let (server_out, client_out) = tokio::io::duplex(64 * 1024);
+    let mut client_reader = BufReader::new(client_out);
+
+    let server_fleet: Arc<dyn FleetControl> = Arc::clone(&fleet) as Arc<dyn FleetControl>;
+    let server_task = tokio::spawn(async move {
+        McpServer::new(server_fleet, McpServerConfig::default())
+            .serve(BufReader::new(server_in), server_out)
+            .await
+            .expect("mcp serve");
+    });
+
+    // Attempting to release another session's lease must be rejected.
+    send_rpc(
+        &mut client_in,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "device_release",
+                "arguments": { "lease_id": foreign_lease.id.as_str() }
+            }
+        }),
+    )
+    .await;
+    let hijack_resp = recv_rpc(&mut client_reader).await;
+    assert_eq!(hijack_resp["result"]["isError"], true);
+
+    // Unknown tool argument fields (e.g. typo `leaseId`) must be rejected.
+    send_rpc(
+        &mut client_in,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "screenshot",
+                "arguments": { "leaseId": "typo" }
+            }
+        }),
+    )
+    .await;
+    let typo_resp = recv_rpc(&mut client_reader).await;
+    assert_eq!(typo_resp["result"]["isError"], true);
+
+    // Missing jsonrpc version and null id return -32600 Invalid Request.
+    send_rpc(
+        &mut client_in,
+        &json!({ "id": 3, "method": "ping", "params": {} }),
+    )
+    .await;
+    let no_ver = recv_rpc(&mut client_reader).await;
+    assert_eq!(no_ver["error"]["code"], -32600);
+
+    send_rpc(
+        &mut client_in,
+        &json!({ "jsonrpc": "2.0", "id": null, "method": "ping", "params": {} }),
+    )
+    .await;
+    let null_id = recv_rpc(&mut client_reader).await;
+    assert_eq!(null_id["error"]["code"], -32600);
+
+    // Acquire own lease, enter HumanTakeover, then disconnect MCP:
+    // disconnect must NOT crash and must leave HumanTakeover intact for the operator.
+    send_rpc(
+        &mut client_in,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "device_acquire", "arguments": {} }
+        }),
+    )
+    .await;
+    let acq_resp = recv_rpc(&mut client_reader).await;
+    let own_lease: Lease = serde_json::from_str(
+        acq_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("lease"),
+    )
+    .expect("parse lease");
+
+    fleet
+        .pause_for_human(&own_lease.device_id)
+        .await
+        .expect("pause_for_human");
+
+    drop(client_in);
+    server_task.await.expect("server join");
+
+    let devices = fleet.list_devices().await.expect("list_devices");
+    let paused = devices
+        .iter()
+        .find(|d| d.id == own_lease.device_id)
+        .expect("paused device must remain intact during HumanTakeover");
+    assert!(matches!(
+        paused.state,
+        podra_core::DeviceState::HumanTakeover { .. }
+    ));
+}
