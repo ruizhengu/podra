@@ -299,3 +299,67 @@ fn mcp_config_detects_and_enables_clients_idempotently_without_clobbering() {
     assert!(codex_toml.contains("[mcp_servers.other]"));
     assert_eq!(codex_toml.matches("[mcp_servers.podra]").count(), 1);
 }
+
+#[test]
+fn mcp_config_preserves_permissions_symlinks_bom_and_toml_inline_comments() {
+    use podra_app::mcp_config::{McpClientKind, detect_mcp_clients, enable_podra_mcp};
+
+    let home = tempfile::tempdir().expect("tempdir");
+    let podra_bin = std::path::Path::new("/usr/local/bin/podra");
+
+    // 1. Mode 0o600 + UTF-8 BOM + symlink on ~/.claude.json must be preserved.
+    let real_claude = home.path().join("dotfiles-claude.json");
+    std::fs::write(&real_claude, "\u{feff}{\"theme\":\"dark\"}\n").expect("write real claude");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&real_claude, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod 600");
+        std::os::unix::fs::symlink(&real_claude, home.path().join(".claude.json"))
+            .expect("symlink claude.json");
+    }
+
+    enable_podra_mcp(McpClientKind::ClaudeCode, home.path(), podra_bin).expect("enable claude");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert!(
+            std::fs::symlink_metadata(home.path().join(".claude.json"))
+                .expect("lstat")
+                .file_type()
+                .is_symlink(),
+            "symlink must be preserved"
+        );
+        let mode = std::fs::metadata(&real_claude)
+            .expect("stat")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "0o600 permissions must be preserved");
+    }
+
+    // 2. Codex TOML with inline comments on headers must not clobber subsequent tables.
+    std::fs::create_dir_all(home.path().join(".codex")).expect("mkdir codex");
+    std::fs::write(
+        home.path().join(".codex/config.toml"),
+        "[mcp_servers.podra] # old comment\ncommand = \"old\"\n\n[mcp_servers.other] # keep me\ncommand = \"other-mcp\"\n",
+    )
+    .expect("write codex");
+
+    enable_podra_mcp(McpClientKind::Codex, home.path(), podra_bin).expect("enable codex");
+    let codex_toml =
+        std::fs::read_to_string(home.path().join(".codex/config.toml")).expect("read codex");
+    assert!(
+        codex_toml.contains("[mcp_servers.other] # keep me"),
+        "subsequent commented table must be preserved: {codex_toml}"
+    );
+    assert!(codex_toml.contains("command = \"other-mcp\""));
+    assert_eq!(codex_toml.matches("[mcp_servers.podra]").count(), 1);
+    assert!(
+        detect_mcp_clients(home.path())
+            .into_iter()
+            .find(|c| c.kind == McpClientKind::Codex)
+            .expect("codex")
+            .enabled
+    );
+}

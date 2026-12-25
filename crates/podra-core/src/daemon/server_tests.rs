@@ -2531,3 +2531,54 @@ async fn daemon_rejects_unsupported_protocol_version() {
 
     handle.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn daemon_auth_restricts_idle_device_controls_to_human_role() {
+    let temp_dir = tempfile::tempdir().expect("tempdir");
+    let sock = temp_dir.path().join("idle-auth.sock");
+    let fleet = new_test_fleet(Arc::new(FakeDeviceBackend::new()));
+
+    let mut auth = DaemonAuth::new();
+    let human_token = auth.issue_token(ClientRole::Human);
+    let agent_token = auth.issue_token(ClientRole::Agent);
+    let observer_token = auth.issue_token(ClientRole::Observer);
+
+    let handle = DaemonServer::bind(sock.clone(), fleet)
+        .expect("bind")
+        .with_auth(auth)
+        .spawn();
+
+    let human = DaemonClient::new(sock.clone()).with_auth_token(human_token);
+    let agent = DaemonClient::new(sock.clone()).with_auth_token(agent_token);
+    let observer = DaemonClient::new(sock).with_auth_token(observer_token);
+
+    assert!(matches!(
+        agent.spawn_idle_device(DeviceSpec::default()).await,
+        Err(PodraError::Forbidden { .. })
+    ));
+    assert!(matches!(
+        observer.spawn_idle_device(DeviceSpec::default()).await,
+        Err(PodraError::Forbidden { .. })
+    ));
+
+    let spawned = human
+        .spawn_idle_device(DeviceSpec::default())
+        .await
+        .expect("human spawn_idle_device");
+
+    assert!(matches!(
+        agent.stop_idle_device(&spawned.id).await,
+        Err(PodraError::Forbidden { .. })
+    ));
+    assert!(matches!(
+        observer.stop_idle_device(&spawned.id).await,
+        Err(PodraError::Forbidden { .. })
+    ));
+
+    human
+        .stop_idle_device(&spawned.id)
+        .await
+        .expect("human stop_idle_device");
+
+    handle.shutdown().await.expect("shutdown");
+}

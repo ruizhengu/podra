@@ -5017,3 +5017,55 @@ async fn daemon_spawn_idle_device_persists_across_agent_release_until_stopped() 
     scenario_spawn_idle_device_persists_across_agent_release_until_stopped(harness.client()).await;
     harness.shutdown().await;
 }
+
+#[tokio::test]
+async fn in_process_idle_device_survives_refresh_and_rejects_usb_and_takeover_stop() {
+    let harness = InProcessHarness::new(16 * GIB);
+    harness
+        .backend
+        .add_usb_device("usb-phys", "Pixel 9", "SER-USB", Some(35));
+
+    let emu = harness
+        .fleet
+        .spawn_idle_device(DeviceSpec::default())
+        .await
+        .expect("spawn_idle_device");
+
+    // `refresh_devices` must NOT detach a user-spawned persistent idle emulator.
+    harness
+        .fleet
+        .refresh_devices()
+        .await
+        .expect("refresh_devices");
+    let listed = harness.fleet.list_devices().await.expect("list_devices");
+    assert!(listed.iter().any(|d| d.id == emu.id));
+
+    // Stopping a physical USB device must fail with UnsupportedOnPhysicalDevice.
+    let usb_err = harness
+        .fleet
+        .stop_idle_device(&DeviceId::new("usb-phys"))
+        .await
+        .expect_err("stop_idle_device must reject USB");
+    assert!(matches!(
+        usb_err,
+        PodraError::UnsupportedOnPhysicalDevice { .. }
+    ));
+
+    // Stopping a device in HumanTakeover must fail with PausedByHuman.
+    let _lease = harness
+        .fleet
+        .bind_agent(AgentIdentity::new("claude"), &emu.id)
+        .await
+        .expect("bind_agent");
+    harness
+        .fleet
+        .pause_for_human(&emu.id)
+        .await
+        .expect("pause_for_human");
+    let takeover_err = harness
+        .fleet
+        .stop_idle_device(&emu.id)
+        .await
+        .expect_err("stop_idle_device must reject HumanTakeover");
+    assert!(matches!(takeover_err, PodraError::PausedByHuman { .. }));
+}

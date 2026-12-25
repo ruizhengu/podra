@@ -44,8 +44,6 @@ impl PodraWorkstation {
         initial_store: AppStore,
         socket_label: impl Into<SharedString>,
     ) -> Self {
-        let home_dir = dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
-        let mcp_clients = detect_mcp_clients(&home_dir);
         Self {
             fleet,
             frame_source,
@@ -55,8 +53,27 @@ impl PodraWorkstation {
             streams: std::collections::HashMap::new(),
             dark_mode_state: std::collections::HashMap::new(),
             add_agent_open: false,
-            mcp_clients,
+            mcp_clients: Vec::new(),
         }
+    }
+
+    fn refresh_mcp_clients_async(&mut self, cx: &mut Context<Self>) {
+        let Some(home_dir) = dirs::home_dir() else {
+            return;
+        };
+        let rt = self.rt.clone();
+        cx.spawn(async move |this, cx| {
+            if let Ok(clients) = rt
+                .spawn_blocking(move || detect_mcp_clients(&home_dir))
+                .await
+            {
+                let _ = this.update(cx, |view, cx| {
+                    view.mcp_clients = clients;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     /// Reconciles active [`FrameSource`] streams with `self.store.devices` asynchronously so the
@@ -123,6 +140,7 @@ impl PodraWorkstation {
 
     pub fn start_event_loop(&mut self, cx: &mut Context<Self>) {
         self.sync_streams(cx);
+        self.refresh_mcp_clients_async(cx);
 
         let fleet = Arc::clone(&self.fleet);
         let rt = self.rt.clone();
@@ -244,15 +262,21 @@ impl PodraWorkstation {
     fn on_toggle_add_agent(&mut self, cx: &mut Context<Self>) {
         self.add_agent_open = !self.add_agent_open;
         if self.add_agent_open {
-            let home_dir = dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
-            self.mcp_clients = detect_mcp_clients(&home_dir);
+            self.refresh_mcp_clients_async(cx);
         }
         cx.notify();
     }
 
     fn on_enable_mcp_client(&mut self, kind: McpClientKind, cx: &mut Context<Self>) {
+        let Some(home_dir) = dirs::home_dir() else {
+            self.store.status_banner = Some(
+                "Cannot enable MCP: unable to determine user home directory (`HOME` unset)"
+                    .to_owned(),
+            );
+            cx.notify();
+            return;
+        };
         let rt = self.rt.clone();
-        let home_dir = dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
         let podra_bin = resolve_podra_cli_binary();
         cx.spawn(async move |this, cx| {
             let home_for_detect = home_dir.clone();
