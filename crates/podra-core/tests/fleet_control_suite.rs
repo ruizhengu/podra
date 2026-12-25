@@ -4777,3 +4777,169 @@ async fn in_process_backend_rejects_snapshot_after_pre_entry_replacement_without
     assert!(matches!(listed[0].state, DeviceState::Idle));
     assert_eq!(listed[0].snapshots, vec!["replacement_clean".to_owned()]);
 }
+
+#[tokio::test]
+async fn in_process_device_snapshot_exposes_emulator_ports() {
+    let harness = InProcessHarness::new(16 * GIB);
+    harness
+        .backend
+        .add_usb_device("usb-1", "Pixel 9", "SER001", Some(35));
+
+    let lease = harness
+        .fleet
+        .acquire(AcquireRequest {
+            agent: AgentIdentity::new("agent"),
+            spec: DeviceSpec {
+                kind: Some(DeviceKind::AndroidEmulator),
+                ..DeviceSpec::default()
+            },
+            ttl_ms: None,
+            ephemeral: true,
+        })
+        .await
+        .expect("acquire ephemeral emulator");
+
+    let devices = harness.fleet.list_devices().await.expect("list_devices");
+    let emu = devices
+        .iter()
+        .find(|d| d.id == lease.device_id)
+        .expect("emulator snapshot");
+    assert_eq!(emu.console_port, Some(5554));
+    assert_eq!(emu.grpc_port, Some(8554));
+
+    let usb = devices
+        .iter()
+        .find(|d| d.id == DeviceId::new("usb-1"))
+        .expect("usb snapshot");
+    assert_eq!(usb.console_port, None);
+    assert_eq!(usb.grpc_port, None);
+}
+
+#[tokio::test]
+async fn in_process_backend_op_timeout_releases_op_lock_for_human_takeover() {
+    let backend = Arc::new(FakeDeviceBackend::new());
+    backend.add_usb_device("usb-wedged", "Pixel 9", "SER-WEDGED", Some(35));
+    let mut cfg = FleetConfig {
+        backend_op_timeout: Duration::from_millis(80),
+        ..FleetConfig::default()
+    };
+    cfg.socket_path = std::path::PathBuf::from("/tmp/unused.sock");
+    let fleet = Arc::new(Fleet::with_memory_probe(
+        Arc::clone(&backend),
+        cfg,
+        Arc::new(FakeMemoryProbe::new(16 * GIB)),
+    ));
+
+    let lease = fleet
+        .bind_agent(AgentIdentity::new("agent"), &DeviceId::new("usb-wedged"))
+        .await
+        .expect("bind_agent");
+
+    let exec_gate = backend.arm_exec_gate();
+    let fleet_for_exec = Arc::clone(&fleet);
+    let lease_id = lease.id.clone();
+    let exec_task = tokio::spawn(async move {
+        fleet_for_exec
+            .exec(
+                Target::Lease(lease_id),
+                DeviceOp::AppInstall {
+                    apk_path: "/tmp/wedged.apk".to_owned(),
+                },
+            )
+            .await
+    });
+
+    exec_gate.wait_entered().await;
+    // Even while `exec_gate` is never released, `pause_for_human` unblocks once `backend_op_timeout` fires.
+    let ticket = tokio::time::timeout(
+        Duration::from_secs(2),
+        fleet.pause_for_human(&DeviceId::new("usb-wedged")),
+    )
+    .await
+    .expect("pause_for_human must not hang forever")
+    .expect("pause_for_human succeeds after exec times out");
+    assert_eq!(ticket.device_id, DeviceId::new("usb-wedged"));
+
+    let exec_err = exec_task
+        .await
+        .expect("exec join")
+        .expect_err("hung exec must time out");
+    assert!(matches!(exec_err, PodraError::Backend { .. }));
+    exec_gate.release();
+}
+
+#[tokio::test]
+async fn in_process_cancelled_acquire_terminates_spawned_clone_before_releasing_ports() {
+    let harness = InProcessHarness::new(16 * GIB);
+    let spawn_gate = harness.backend.arm_spawn_gate();
+    let term_gate = harness.backend.arm_terminate_gate();
+
+    let fleet = Arc::clone(&harness.fleet);
+    let acquire_task = tokio::spawn(async move {
+        fleet
+            .acquire(AcquireRequest {
+                agent: AgentIdentity::new("agent-cancelled"),
+                spec: DeviceSpec {
+                    kind: Some(DeviceKind::AndroidEmulator),
+                    ..DeviceSpec::default()
+                },
+                ttl_ms: None,
+                ephemeral: true,
+            })
+            .await
+    });
+
+    spawn_gate.wait_entered().await;
+    acquire_task.abort();
+    let _ = acquire_task.await;
+
+    // Release the spawn; the supervisor task must call `terminate` before releasing ports 5554/8554.
+    spawn_gate.release();
+    term_gate.wait_entered().await;
+
+    // While terminate is still in flight, the first port pair (5554/8554) must remain reserved.
+    let second = harness
+        .fleet
+        .acquire(AcquireRequest {
+            agent: AgentIdentity::new("agent-2"),
+            spec: DeviceSpec {
+                kind: Some(DeviceKind::AndroidEmulator),
+                ..DeviceSpec::default()
+            },
+            ttl_ms: None,
+            ephemeral: true,
+        })
+        .await
+        .expect("second acquire gets disjoint port pair");
+    let listed = harness.fleet.list_devices().await.expect("list_devices");
+    let second_snap = listed
+        .iter()
+        .find(|d| d.id == second.device_id)
+        .expect("second device listed");
+    assert_eq!(second_snap.console_port, Some(5556));
+    assert_eq!(second_snap.grpc_port, Some(8556));
+
+    // Once terminate finishes, ports 5554/8554 are reclaimed for the next clone.
+    term_gate.release();
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let third = harness
+        .fleet
+        .acquire(AcquireRequest {
+            agent: AgentIdentity::new("agent-3"),
+            spec: DeviceSpec {
+                kind: Some(DeviceKind::AndroidEmulator),
+                ..DeviceSpec::default()
+            },
+            ttl_ms: None,
+            ephemeral: true,
+        })
+        .await
+        .expect("third acquire reuses reclaimed ports");
+    let listed = harness.fleet.list_devices().await.expect("list_devices");
+    let third_snap = listed
+        .iter()
+        .find(|d| d.id == third.device_id)
+        .expect("third device listed");
+    assert_eq!(third_snap.console_port, Some(5554));
+    assert_eq!(third_snap.grpc_port, Some(8554));
+}

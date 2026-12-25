@@ -194,6 +194,8 @@ impl ManagedDevice {
             name: self.name.clone(),
             serial: self.handle.serial.clone(),
             api_level: self.api_level,
+            console_port: self.handle.console_port,
+            grpc_port: self.handle.grpc_port,
             ephemeral: self.ephemeral,
             state: self.state.to_public(),
             snapshots: self.snapshots.clone(),
@@ -1040,7 +1042,62 @@ impl<B: DeviceBackend + 'static> Fleet<B> {
             grpc_port: reservation.ports.grpc,
         };
 
-        let spawned = self.backend.spawn_clone(clone_spec).await?;
+        let backend = Arc::clone(&self.backend);
+        let state_for_spawn = Arc::clone(&self.state);
+        let terminate_timeout = self.config.backend_op_timeout;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let spawned = match backend.spawn_clone(clone_spec).await {
+                Ok(spawned) => spawned,
+                Err(err) => {
+                    let _ = tx.send(Err(err));
+                    return;
+                }
+            };
+            if let Err(Ok((spawned, reservation))) = tx.send(Ok((spawned, reservation))) {
+                // The caller cancelled `acquire` while `spawn_clone` was in flight; tear down the
+                // newly booted clone before releasing its ports, or quarantine its ports as an
+                // orphan clone if termination fails or times out.
+                let reserved_ports = reservation.ports;
+                let term_res =
+                    tokio::time::timeout(terminate_timeout, backend.terminate(&spawned.handle))
+                        .await;
+                let failed = match term_res {
+                    Ok(Ok(())) => false,
+                    Ok(Err(err)) => {
+                        tracing::warn!(
+                            device_id = %spawned.handle.id,
+                            error = %err,
+                            "failed to terminate clone after acquire was cancelled; quarantining ports"
+                        );
+                        true
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            device_id = %spawned.handle.id,
+                            timeout_ms = terminate_timeout.as_millis(),
+                            "timed out terminating clone after acquire was cancelled; quarantining ports"
+                        );
+                        true
+                    }
+                };
+                if failed {
+                    let mut state = crate::lock_unpoisoned(&state_for_spawn);
+                    reservation.commit(&mut state);
+                    let orphan_id = state.next_orphan_id;
+                    state.next_orphan_id = state.next_orphan_id.saturating_add(1);
+                    state.orphan_clones.push(OrphanClone {
+                        id: orphan_id,
+                        handle: spawned.handle,
+                        reserved_ports,
+                    });
+                }
+            }
+        });
+
+        let (spawned, reservation) = rx.await.map_err(|_| PodraError::Backend {
+            message: "clone spawn task aborted unexpectedly".to_owned(),
+        })??;
         let reserved_ports = reservation.ports;
         let device_id = spawned.handle.id.clone();
 
@@ -1522,24 +1579,40 @@ impl<B: DeviceBackend + 'static> Fleet<B> {
             device_id: handle.id.clone(),
         };
 
+        let op_timeout = self.config.backend_op_timeout;
+        let timeout_err = || PodraError::Backend {
+            message: format!(
+                "backend operation on `{}` timed out after {} ms",
+                handle.id,
+                op_timeout.as_millis()
+            ),
+        };
+
         if replaced() {
             return Err(not_found());
         }
-        match op().await {
+        let first_attempt = match tokio::time::timeout(op_timeout, op()).await {
+            Ok(res) => res,
+            Err(_) => return Err(timeout_err()),
+        };
+        match first_attempt {
             Ok(value) => Ok(value),
             Err(err) if err.is_recoverable_device_error() => {
                 if replaced() {
                     return Err(not_found());
                 }
-                match self.backend.health_recover(handle).await {
-                    Ok(HealthState::Healthy | HealthState::Recovered) => {
+                match tokio::time::timeout(op_timeout, self.backend.health_recover(handle)).await {
+                    Ok(Ok(HealthState::Healthy | HealthState::Recovered)) => {
                         if replaced() {
                             Err(not_found())
                         } else {
-                            op().await
+                            match tokio::time::timeout(op_timeout, op()).await {
+                                Ok(res) => res,
+                                Err(_) => Err(timeout_err()),
+                            }
                         }
                     }
-                    Ok(HealthState::Unhealthy { reason }) => {
+                    Ok(Ok(HealthState::Unhealthy { reason })) => {
                         tracing::warn!(
                             device_id = %handle.id,
                             %reason,
@@ -1547,11 +1620,19 @@ impl<B: DeviceBackend + 'static> Fleet<B> {
                         );
                         Err(err)
                     }
-                    Err(recover_err) => {
+                    Ok(Err(recover_err)) => {
                         tracing::warn!(
                             device_id = %handle.id,
                             error = %recover_err,
                             "health_recover failed"
+                        );
+                        Err(err)
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            device_id = %handle.id,
+                            timeout_ms = op_timeout.as_millis(),
+                            "health_recover timed out"
                         );
                         Err(err)
                     }

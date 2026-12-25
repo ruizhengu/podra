@@ -12,11 +12,20 @@ use crate::types::{
 /// Maximum allowed single JSON-RPC frame size (16 MiB).
 pub(super) const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
-/// A [`DaemonRequest`] together with the caller's optional authentication token.
+/// Wire protocol version spoken by [`super::DaemonClient`] and [`super::DaemonServer`].
+pub(super) const PROTOCOL_VERSION: u32 = 1;
+
+const fn default_protocol_version() -> u32 {
+    PROTOCOL_VERSION
+}
+
+/// A [`DaemonRequest`] together with the wire protocol version and optional authentication token.
 ///
-/// Flattening keeps unauthenticated JSON frames identical to what a client without a token sends.
+/// Flattening keeps request payloads compact while allowing version checks before dispatch.
 #[derive(Serialize, Deserialize)]
 pub(super) struct RequestEnvelope {
+    #[serde(default = "default_protocol_version")]
+    pub(super) protocol_version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) auth_token: Option<AuthToken>,
     #[serde(flatten)]
@@ -26,6 +35,7 @@ pub(super) struct RequestEnvelope {
 impl RequestEnvelope {
     pub(super) fn new(request: DaemonRequest, auth_token: Option<AuthToken>) -> Self {
         Self {
+            protocol_version: PROTOCOL_VERSION,
             auth_token,
             request,
         }

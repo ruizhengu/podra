@@ -4,48 +4,15 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::error::PodraError;
-use crate::types::{DeviceId, DeviceKind, DeviceOp, DeviceOpResult, SnapshotInfo, SnapshotOp};
+use crate::types::{
+    DeviceId, DeviceKind, DeviceOp, DeviceOpResult, SnapshotInfo, SnapshotOp, define_string_id,
+};
 
-/// Opaque backend-minted identifier for one concrete device incarnation (e.g. ADB transport ID,
-/// emulator PID + launch nonce, or fake-backend sequence token).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct DeviceInstanceId(pub String);
-
-impl DeviceInstanceId {
-    #[must_use]
-    pub fn new(id: impl Into<String>) -> Self {
-        Self(id.into())
-    }
-
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl AsRef<str> for DeviceInstanceId {
-    fn as_ref(&self) -> &str {
-        &self.0
-    }
-}
-
-impl From<String> for DeviceInstanceId {
-    fn from(value: String) -> Self {
-        Self(value)
-    }
-}
-
-impl From<&str> for DeviceInstanceId {
-    fn from(value: &str) -> Self {
-        Self(value.to_owned())
-    }
-}
-
-impl fmt::Display for DeviceInstanceId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
+define_string_id! {
+    /// Opaque backend-minted identifier for one concrete device incarnation (e.g. ADB transport ID,
+    /// emulator PID + launch nonce, or fake-backend sequence token).
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    pub struct DeviceInstanceId;
 }
 
 /// Logical handle identifying a backend-managed device incarnation (see [`DeviceBackend`] for

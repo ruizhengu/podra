@@ -16,6 +16,9 @@ pub struct FleetConfig {
     pub default_lease_ttl: Duration,
     /// Maximum duration an agent call parks during `HumanTakeover` before returning `PausedByHuman`.
     pub takeover_wait_timeout: Duration,
+    /// Maximum duration a single backend call (`exec`, `snapshot`, `health_recover`, or
+    /// cancelled-spawn `terminate`) may hold the per-device operation lock before timing out.
+    pub backend_op_timeout: Duration,
     /// Starting even ADB console port (`5554, 5556, ...`).
     pub console_port_start: u16,
     /// Maximum number of concurrent managed emulator port pairs.
@@ -37,6 +40,7 @@ impl Default for FleetConfig {
             clone_ram_estimate_bytes: 2 * GIB,
             default_lease_ttl: Duration::from_secs(30 * 60),
             takeover_wait_timeout: Duration::from_secs(120),
+            backend_op_timeout: Duration::from_secs(60),
             console_port_start: 5554,
             max_emulator_slots: 16,
             grpc_port_start: 8554,
