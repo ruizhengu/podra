@@ -6,14 +6,12 @@ use std::sync::Arc;
 
 use gpui::{App, Bounds, WindowBounds, WindowOptions, prelude::*, px, size};
 use gpui_platform::application;
+use podra_app::mcp_config::resolve_podra_cli_binary;
 use podra_app::store::AppStore;
 use podra_app::ui::PodraWorkstation;
 use podra_app::video::{FakeFrameSource, FrameSource, ScrcpyConfig, ScrcpyFrameSource};
 use podra_core::testing::{FakeDeviceBackend, FakeMemoryProbe};
-use podra_core::{
-    AcquireRequest, AgentIdentity, DaemonClient, DeviceOp, Fleet, FleetConfig, FleetControl,
-    MemoryProbe, SnapshotOp, SystemMemoryProbe, Target,
-};
+use podra_core::{DaemonClient, Fleet, FleetConfig, FleetControl, MemoryProbe, SystemMemoryProbe};
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -86,27 +84,48 @@ fn main() {
     ) = if demo_mode {
         rt.block_on(build_demo_state())
     } else {
-        let socket_path = custom_socket.unwrap_or_else(|| FleetConfig::default().socket_path);
+        let socket_path = custom_socket
+            .clone()
+            .unwrap_or_else(|| FleetConfig::default().socket_path);
         let label = socket_path.display().to_string();
-        let client: Arc<dyn FleetControl> = Arc::new(DaemonClient::new(socket_path));
+        let podra_bin = resolve_podra_cli_binary();
         let available = SystemMemoryProbe.available_bytes();
         let total = query_host_total_ram_bytes(available.max(16 * GIB));
         let mut store = AppStore::new(total, available);
-        match rt.block_on(client.list_devices()) {
-            Ok(devices) => {
-                store.daemon_connected = true;
-                store.sync_devices(devices);
+
+        let client: Arc<dyn FleetControl> = match rt.block_on(
+            DaemonClient::connect_or_spawn_binary(socket_path.clone(), podra_bin),
+        ) {
+            Ok(client) => {
+                match rt.block_on(client.list_devices()) {
+                    Ok(devices) => {
+                        store.daemon_connected = true;
+                        store.sync_devices(devices);
+                    }
+                    Err(err) => {
+                        store.daemon_connected = false;
+                        store.status_banner = Some(format!("Failed to sync daemon: {err}"));
+                    }
+                }
+                Arc::new(client)
             }
-            Err(_) => {
+            Err(err) => {
                 store.daemon_connected = false;
-                store.status_banner =
-                    Some("Daemon offline — run `podra daemon` or launch with `--demo`".to_owned());
+                store.status_banner = Some(format!(
+                    "Daemon unavailable ({err}) — run `podra daemon` or launch with `--demo`"
+                ));
+                Arc::new(DaemonClient::new(socket_path))
             }
-        }
+        };
         let video: Arc<dyn FrameSource> = Arc::new(ScrcpyFrameSource::new(ScrcpyConfig::default()));
         (client, video, store, label)
     };
 
+    let custom_socket_for_win = if demo_mode {
+        None
+    } else {
+        custom_socket.clone()
+    };
     let rt_handle = rt.handle().clone();
     application().run(move |cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(1440.0), px(900.0)), cx);
@@ -114,6 +133,7 @@ fn main() {
         let video_for_win = Arc::clone(&frame_source);
         let store_for_win = initial_store.clone();
         let label_for_win = socket_label.clone();
+        let socket_for_win = custom_socket_for_win.clone();
         let rt_for_win = rt_handle.clone();
 
         cx.open_window(
@@ -129,6 +149,7 @@ fn main() {
                         rt_for_win,
                         store_for_win,
                         label_for_win,
+                        socket_for_win,
                     );
                     view.start_event_loop(cx);
                     view
@@ -147,55 +168,14 @@ async fn build_demo_state() -> (
     String,
 ) {
     let backend = Arc::new(FakeDeviceBackend::new());
-    backend.add_usb_device("usb-pixel-8", "Pixel 8 Pro", "USB8PRO", Some(35));
-
     let fleet = Arc::new(Fleet::with_memory_probe(
         backend,
         FleetConfig::default(),
         Arc::new(FakeMemoryProbe::new(34 * GIB)),
     ));
 
-    let mut store = AppStore::new(48 * GIB, 34 * GIB);
-    let mut rx = fleet.subscribe().await.ok();
-
-    if let Ok(lease1) = fleet
-        .acquire(AcquireRequest::ephemeral(
-            AgentIdentity::new("Agent 1").with_worktree("claude / fix-auth"),
-        ))
-        .await
-    {
-        let _ = fleet
-            .snapshot(
-                Target::Lease(lease1.id.clone()),
-                SnapshotOp::Save {
-                    name: "logged_in".to_owned(),
-                },
-            )
-            .await;
-        let _ = fleet
-            .exec(
-                Target::Lease(lease1.id),
-                DeviceOp::AppInstall {
-                    apk_path: "debug.apk".to_owned(),
-                },
-            )
-            .await;
-    }
-
-    let _ = fleet
-        .acquire(AcquireRequest::ephemeral(
-            AgentIdentity::new("Agent 2").with_worktree("codex / checkout"),
-        ))
-        .await;
-
-    if let Ok(devices) = fleet.list_devices().await {
-        store.sync_devices(devices);
-    }
-    if let Some(ref mut events) = rx {
-        while let Ok(ev) = events.try_recv() {
-            store.apply_event(ev);
-        }
-    }
+    // Start cleanly with 0 devices and 0 agents; user clicks `+ Add Device` or `+ Add Agent`.
+    let store = AppStore::new(48 * GIB, 34 * GIB);
 
     (
         fleet as Arc<dyn FleetControl>,

@@ -4,10 +4,13 @@ use gpui::{
     AnyElement, Context, IntoElement, MouseButton, SharedString, Window, div, prelude::*, px,
 };
 use podra_core::{
-    AcquireRequest, AgentIdentity, DeviceId, DeviceOp, DeviceSnapshot, DeviceState, FleetControl,
-    SnapshotOp, Target,
+    AgentIdentity, DeviceId, DeviceKind, DeviceOp, DeviceSnapshot, DeviceSpec, DeviceState,
+    FleetControl, SnapshotOp, Target,
 };
 
+use crate::mcp_config::{
+    McpClientKind, McpClientStatus, detect_mcp_clients, enable_podra_mcp, resolve_podra_cli_binary,
+};
 use crate::store::{ActionEntryState, AgentRow, AgentStatus, AppStore};
 use crate::ui::theme::{
     AMBER_DOT, AMBER_RING, AMBER_TEXT, AMBER_TINT, BG_CANVAS, BG_CHROME, BG_HOVER, BG_PILL,
@@ -27,8 +30,11 @@ pub struct PodraWorkstation {
     rt: tokio::runtime::Handle,
     store: AppStore,
     socket_label: SharedString,
+    custom_socket: Option<std::path::PathBuf>,
     streams: std::collections::HashMap<DeviceId, (StreamId, QualityTier)>,
     dark_mode_state: std::collections::HashMap<DeviceId, bool>,
+    add_agent_open: bool,
+    mcp_clients: Vec<McpClientStatus>,
 }
 
 impl PodraWorkstation {
@@ -38,6 +44,7 @@ impl PodraWorkstation {
         rt: tokio::runtime::Handle,
         initial_store: AppStore,
         socket_label: impl Into<SharedString>,
+        custom_socket: Option<std::path::PathBuf>,
     ) -> Self {
         Self {
             fleet,
@@ -45,9 +52,31 @@ impl PodraWorkstation {
             rt,
             store: initial_store,
             socket_label: socket_label.into(),
+            custom_socket,
             streams: std::collections::HashMap::new(),
             dark_mode_state: std::collections::HashMap::new(),
+            add_agent_open: false,
+            mcp_clients: Vec::new(),
         }
+    }
+
+    fn refresh_mcp_clients_async(&mut self, cx: &mut Context<Self>) {
+        let Some(home_dir) = dirs::home_dir() else {
+            return;
+        };
+        let rt = self.rt.clone();
+        cx.spawn(async move |this, cx| {
+            if let Ok(clients) = rt
+                .spawn_blocking(move || detect_mcp_clients(&home_dir))
+                .await
+            {
+                let _ = this.update(cx, |view, cx| {
+                    view.mcp_clients = clients;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     /// Reconciles active [`FrameSource`] streams with `self.store.devices` asynchronously so the
@@ -114,6 +143,7 @@ impl PodraWorkstation {
 
     pub fn start_event_loop(&mut self, cx: &mut Context<Self>) {
         self.sync_streams(cx);
+        self.refresh_mcp_clients_async(cx);
 
         let fleet = Arc::clone(&self.fleet);
         let rt = self.rt.clone();
@@ -219,14 +249,71 @@ impl PodraWorkstation {
         .detach();
     }
 
-    fn on_clone_snapshot(&mut self, cx: &mut Context<Self>) {
-        let next_idx = self.store.devices.len() + 1;
+    fn on_add_device(&mut self, cx: &mut Context<Self>) {
         self.run_fleet_action(cx, None, move |fleet| async move {
-            let agent =
-                AgentIdentity::new(format!("Agent {next_idx}")).with_worktree("manual-clone");
-            fleet.acquire(AcquireRequest::ephemeral(agent)).await?;
+            fleet.spawn_idle_device(DeviceSpec::default()).await?;
             Ok(())
         });
+    }
+
+    fn on_stop_idle_device(&mut self, device_id: DeviceId, cx: &mut Context<Self>) {
+        self.run_fleet_action(cx, None, move |fleet| async move {
+            fleet.stop_idle_device(&device_id).await
+        });
+    }
+
+    fn on_toggle_add_agent(&mut self, cx: &mut Context<Self>) {
+        self.add_agent_open = !self.add_agent_open;
+        if self.add_agent_open {
+            self.refresh_mcp_clients_async(cx);
+        }
+        cx.notify();
+    }
+
+    fn on_enable_mcp_client(&mut self, kind: McpClientKind, cx: &mut Context<Self>) {
+        let Some(home_dir) = dirs::home_dir() else {
+            self.store.status_banner = Some(
+                "Cannot enable MCP: unable to determine user home directory (`HOME` unset)"
+                    .to_owned(),
+            );
+            cx.notify();
+            return;
+        };
+        let rt = self.rt.clone();
+        let podra_bin = resolve_podra_cli_binary();
+        let custom_socket = self.custom_socket.clone();
+        cx.spawn(async move |this, cx| {
+            let home_for_detect = home_dir.clone();
+            let res = rt
+                .spawn_blocking(move || {
+                    let path =
+                        enable_podra_mcp(kind, &home_dir, &podra_bin, custom_socket.as_deref())?;
+                    let updated_clients = detect_mcp_clients(&home_for_detect);
+                    Ok::<_, podra_core::PodraError>((path, updated_clients))
+                })
+                .await;
+            match res {
+                Ok(Ok((path, updated_clients))) => {
+                    let _ = this.update(cx, |view, cx| {
+                        view.mcp_clients = updated_clients;
+                        view.store.status_banner = Some(format!(
+                            "Enabled Podra MCP for {} ({})",
+                            kind.display_name(),
+                            path.display()
+                        ));
+                        cx.notify();
+                    });
+                }
+                Ok(Err(err)) => {
+                    let _ = this.update(cx, |view, cx| {
+                        view.store.status_banner = Some(err.to_string());
+                        cx.notify();
+                    });
+                }
+                Err(_) => {}
+            }
+        })
+        .detach();
     }
 
     fn on_take_over(&mut self, device_id: DeviceId, cx: &mut Context<Self>) {
@@ -375,9 +462,9 @@ impl PodraWorkstation {
                             .cursor_pointer()
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(|view, _, _, cx| view.on_clone_snapshot(cx)),
+                                cx.listener(|view, _, _, cx| view.on_add_device(cx)),
                             )
-                            .child("+ Clone"),
+                            .child("+ Add Device"),
                     ),
             )
     }
@@ -438,6 +525,45 @@ impl PodraWorkstation {
                     .items_center()
                     .justify_center()
                     .gap_8()
+                    .when(tiles.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .text_size(px(14.0))
+                                        .text_color(color(TEXT_PRIMARY))
+                                        .child("No devices running"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(color(TEXT_SUBTLE))
+                                        .child(
+                                            "Add an Android device to inspect directly or let connected agents claim it.",
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .mt_1()
+                                        .px_4()
+                                        .py_2()
+                                        .rounded(px(6.0))
+                                        .bg(color(BTN_PRIMARY_BG))
+                                        .text_color(color(BTN_PRIMARY_FG))
+                                        .text_size(px(12.0))
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|view, _, _, cx| view.on_add_device(cx)),
+                                        )
+                                        .child("+ Add Device"),
+                                ),
+                        )
+                    })
                     .children(tiles),
             )
             .child(
@@ -462,9 +588,9 @@ impl PodraWorkstation {
                             .cursor_pointer()
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(|view, _, _, cx| view.on_clone_snapshot(cx)),
+                                cx.listener(|view, _, _, cx| view.on_add_device(cx)),
                             )
-                            .child("+ Clone Snapshot"),
+                            .child("+ Add Device"),
                     ),
             )
     }
@@ -497,6 +623,9 @@ impl PodraWorkstation {
         let select_device_id = dev.id.clone();
         let dark_device_id = dev.id.clone();
         let snap_device_id = dev.id.clone();
+        let stop_device_id = dev.id.clone();
+        let can_stop_idle =
+            matches!(dev.state, DeviceState::Idle) && dev.kind != DeviceKind::AndroidUsb;
 
         let screen_caption = match &dev.state {
             DeviceState::HumanTakeover { .. } => "Human Takeover · Direct Input Active".to_owned(),
@@ -682,9 +811,117 @@ impl PodraWorkstation {
                                     }),
                                 )
                                 .child("Snap"),
-                        ),
+                        )
+                        .when(can_stop_idle, |pill| {
+                            pill.child(
+                                div()
+                                    .px_2()
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .text_size(px(11.0))
+                                    .text_color(color(ERROR_TEXT))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |view, _, _, cx| {
+                                            view.on_stop_idle_device(stop_device_id.clone(), cx);
+                                        }),
+                                    )
+                                    .child("Stop"),
+                            )
+                        }),
                 )
             })
+    }
+
+    fn render_add_agent_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let client_rows: Vec<AnyElement> = self
+            .mcp_clients
+            .iter()
+            .map(|client| {
+                let kind = client.kind;
+                let badge = if client.enabled {
+                    "Enabled ✓"
+                } else {
+                    "Enable MCP"
+                };
+                div()
+                    .w_full()
+                    .py_2()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(color(TEXT_PRIMARY))
+                                    .child(kind.display_name()),
+                            )
+                            .when(client.detected, |row| {
+                                row.child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(color(TEXT_SUBTLE))
+                                        .child("installed"),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .px_2()
+                            .py(px(3.0))
+                            .rounded(px(5.0))
+                            .bg(if client.enabled {
+                                color(BG_PILL)
+                            } else {
+                                color(BTN_PRIMARY_BG)
+                            })
+                            .text_size(px(11.0))
+                            .text_color(if client.enabled {
+                                color(EMERALD_DOT)
+                            } else {
+                                color(BTN_PRIMARY_FG)
+                            })
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |view, _, _, cx| {
+                                    view.on_enable_mcp_client(kind, cx);
+                                }),
+                            )
+                            .child(badge),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        div()
+            .px_5()
+            .py_4()
+            .bg(color(BG_SCREEN_RECESS))
+            .border_b_1()
+            .border_color(color(BORDER_HAIRLINE))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(color(TEXT_PRIMARY))
+                    .child("Connect your coding agent via Podra MCP"),
+            )
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(color(TEXT_SUBTLE))
+                    .child("One click registers `podra mcp` — agents appear here live when they claim a device."),
+            )
+            .children(client_rows)
     }
 
     fn render_agent_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -714,17 +951,48 @@ impl PodraWorkstation {
                     .justify_between()
                     .child(
                         div()
-                            .text_size(px(11.0))
-                            .text_color(color(TEXT_SUBTLE))
-                            .child("AGENTS"),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(color(TEXT_SUBTLE))
+                                    .child("AGENTS"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(color(TEXT_SUBTLE))
+                                    .child(format!("· {}", self.store.agents.len())),
+                            ),
                     )
                     .child(
                         div()
+                            .px_2()
+                            .py(px(3.0))
+                            .rounded(px(5.0))
+                            .bg(color(BG_PILL))
+                            .hover(|s| s.bg(color(BG_HOVER)))
+                            .border_1()
+                            .border_color(color(BORDER_HAIRLINE))
                             .text_size(px(11.0))
-                            .text_color(color(TEXT_SUBTLE))
-                            .child(format!("{} connected", self.store.agents.len())),
+                            .text_color(color(TEXT_PRIMARY))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|view, _, _, cx| view.on_toggle_add_agent(cx)),
+                            )
+                            .child(if self.add_agent_open {
+                                "Done"
+                            } else {
+                                "+ Add Agent"
+                            }),
                     ),
             )
+            .when(self.add_agent_open, |this| {
+                this.child(self.render_add_agent_panel(cx))
+            })
             .when_some(self.store.status_banner.clone(), |this, msg| {
                 this.child(
                     div()
@@ -743,12 +1011,44 @@ impl PodraWorkstation {
                     .flex_1()
                     .flex()
                     .flex_col()
-                    .when(rows.is_empty(), |this| {
-                        this.p_5().child(
+                    .when(rows.is_empty() && !self.add_agent_open, |this| {
+                        this.p_6().child(
                             div()
-                                .text_size(px(12.0))
-                                .text_color(color(TEXT_SUBTLE))
-                                .child("No agents leased yet. Connect via `podra mcp` or click + Clone."),
+                                .flex()
+                                .flex_col()
+                                .items_start()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .text_color(color(TEXT_PRIMARY))
+                                        .child("No agents connected"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(color(TEXT_SUBTLE))
+                                        .child(
+                                            "Enable Podra MCP for Claude Code, Cursor, OpenCode, Gemini CLI, or Codex to see live sessions here.",
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .px_3()
+                                        .py_1()
+                                        .rounded(px(6.0))
+                                        .bg(color(BTN_PRIMARY_BG))
+                                        .text_color(color(BTN_PRIMARY_FG))
+                                        .text_size(px(12.0))
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|view, _, _, cx| {
+                                                view.on_toggle_add_agent(cx);
+                                            }),
+                                        )
+                                        .child("+ Add Agent"),
+                                ),
                         )
                     })
                     .children(rows),

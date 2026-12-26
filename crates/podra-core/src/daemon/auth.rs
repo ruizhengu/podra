@@ -260,11 +260,13 @@ impl LeaseOwnership {
                         }
                     }
                 }
-                DaemonRequest::ForceRelease { .. }
+                DaemonRequest::SpawnIdleDevice(_)
+                | DaemonRequest::StopIdleDevice { .. }
+                | DaemonRequest::ForceRelease { .. }
                 | DaemonRequest::PauseForHuman { .. }
                 | DaemonRequest::ResumeAgent { .. }
                 | DaemonRequest::ResumeTakeover { .. } => {
-                    forbidden("agent role cannot invoke human takeover controls")
+                    forbidden("agent role cannot invoke human controls")
                 }
             },
         }

@@ -29,6 +29,12 @@ const RETRY_INTERVAL: Duration = Duration::from_millis(100);
 trait DelegatingFleetControl: Send + Sync {
     fn inner(&self) -> &dyn FleetControl;
 
+    async fn spawn_idle_device(&self, spec: DeviceSpec) -> Result<DeviceSnapshot, PodraError> {
+        self.inner().spawn_idle_device(spec).await
+    }
+    async fn stop_idle_device(&self, device_id: &DeviceId) -> Result<(), PodraError> {
+        self.inner().stop_idle_device(device_id).await
+    }
     async fn list_devices(&self) -> Result<Vec<DeviceSnapshot>, PodraError> {
         self.inner().list_devices().await
     }
@@ -79,6 +85,12 @@ struct WrappedFleet<T>(T);
 
 #[async_trait]
 impl<T: DelegatingFleetControl> FleetControl for WrappedFleet<T> {
+    async fn spawn_idle_device(&self, spec: DeviceSpec) -> Result<DeviceSnapshot, PodraError> {
+        self.0.spawn_idle_device(spec).await
+    }
+    async fn stop_idle_device(&self, device_id: &DeviceId) -> Result<(), PodraError> {
+        self.0.stop_idle_device(device_id).await
+    }
     async fn list_devices(&self) -> Result<Vec<DeviceSnapshot>, PodraError> {
         self.0.list_devices().await
     }
@@ -130,6 +142,12 @@ static NOOP_FLEET: NoopFleet = NoopFleet;
 
 #[async_trait]
 impl FleetControl for NoopFleet {
+    async fn spawn_idle_device(&self, _spec: DeviceSpec) -> Result<DeviceSnapshot, PodraError> {
+        Err(PodraError::NoAvailableDevice)
+    }
+    async fn stop_idle_device(&self, _device_id: &DeviceId) -> Result<(), PodraError> {
+        Ok(())
+    }
     async fn list_devices(&self) -> Result<Vec<DeviceSnapshot>, PodraError> {
         Ok(Vec::new())
     }
@@ -2510,6 +2528,57 @@ async fn daemon_rejects_unsupported_protocol_version() {
         }
         other => panic!("expected Protocol version mismatch error, got {other:?}"),
     }
+
+    handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn daemon_auth_restricts_idle_device_controls_to_human_role() {
+    let temp_dir = tempfile::tempdir().expect("tempdir");
+    let sock = temp_dir.path().join("idle-auth.sock");
+    let fleet = new_test_fleet(Arc::new(FakeDeviceBackend::new()));
+
+    let mut auth = DaemonAuth::new();
+    let human_token = auth.issue_token(ClientRole::Human);
+    let agent_token = auth.issue_token(ClientRole::Agent);
+    let observer_token = auth.issue_token(ClientRole::Observer);
+
+    let handle = DaemonServer::bind(sock.clone(), fleet)
+        .expect("bind")
+        .with_auth(auth)
+        .spawn();
+
+    let human = DaemonClient::new(sock.clone()).with_auth_token(human_token);
+    let agent = DaemonClient::new(sock.clone()).with_auth_token(agent_token);
+    let observer = DaemonClient::new(sock).with_auth_token(observer_token);
+
+    assert!(matches!(
+        agent.spawn_idle_device(DeviceSpec::default()).await,
+        Err(PodraError::Forbidden { .. })
+    ));
+    assert!(matches!(
+        observer.spawn_idle_device(DeviceSpec::default()).await,
+        Err(PodraError::Forbidden { .. })
+    ));
+
+    let spawned = human
+        .spawn_idle_device(DeviceSpec::default())
+        .await
+        .expect("human spawn_idle_device");
+
+    assert!(matches!(
+        agent.stop_idle_device(&spawned.id).await,
+        Err(PodraError::Forbidden { .. })
+    ));
+    assert!(matches!(
+        observer.stop_idle_device(&spawned.id).await,
+        Err(PodraError::Forbidden { .. })
+    ));
+
+    human
+        .stop_idle_device(&spawned.id)
+        .await
+        .expect("human stop_idle_device");
 
     handle.shutdown().await.expect("shutdown");
 }

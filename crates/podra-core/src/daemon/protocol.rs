@@ -5,8 +5,8 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWr
 use super::AuthToken;
 use crate::error::PodraError;
 use crate::types::{
-    AcquireRequest, AgentIdentity, DeviceId, DeviceOp, DeviceOpResult, DeviceSnapshot, FleetEvent,
-    Lease, LeaseId, ResumeMode, SnapshotInfo, SnapshotOp, TakeoverTicket, Target,
+    AcquireRequest, AgentIdentity, DeviceId, DeviceOp, DeviceOpResult, DeviceSnapshot, DeviceSpec,
+    FleetEvent, Lease, LeaseId, ResumeMode, SnapshotInfo, SnapshotOp, TakeoverTicket, Target,
 };
 
 /// Maximum allowed single JSON-RPC frame size (16 MiB).
@@ -46,6 +46,10 @@ impl RequestEnvelope {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params", rename_all = "snake_case")]
 pub(super) enum DaemonRequest {
+    SpawnIdleDevice(DeviceSpec),
+    StopIdleDevice {
+        device_id: DeviceId,
+    },
     ListDevices,
     Acquire(AcquireRequest),
     Release {
@@ -96,6 +100,7 @@ impl DaemonRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "result", content = "data", rename_all = "snake_case")]
 pub(super) enum DaemonResult {
+    Device(DeviceSnapshot),
     Devices(Vec<DeviceSnapshot>),
     Lease(Lease),
     Unit,
@@ -108,6 +113,7 @@ pub(super) enum DaemonResult {
 impl DaemonResult {
     pub(super) const fn variant_name(&self) -> &'static str {
         match self {
+            Self::Device(_) => "device",
             Self::Devices(_) => "devices",
             Self::Lease(_) => "lease",
             Self::Unit => "unit",

@@ -19,7 +19,7 @@ Before locking the module graph, two structural decisions were evaluated against
 
 | Dimension | Option A: Shallow Split (`DeviceManager`, `LeaseManager`, `SnapshotManager`, `PortAllocator`) | Option B (Chosen): Deep Unified `Fleet` Module |
 |---|---|---|
-| **Interface surface** | 4 separate interfaces; callers must coordinate port allocation → emulator spawn → lease acquisition → snapshot rollback → RAM check in the right order. | **1 interface (`FleetControl`)** with cohesive domain operations (`list_devices`, `acquire`, `release`, `force_release`, `bind_agent`, `pause_for_human`, `resume_agent`, `resume_takeover`, `snapshot`, `exec`, `subscribe`). |
+| **Interface surface** | 4 separate interfaces; callers must coordinate port allocation → emulator spawn → lease acquisition → snapshot rollback → RAM check in the right order. | **1 interface (`FleetControl`)** with cohesive domain operations (`spawn_idle_device`, `stop_idle_device`, `list_devices`, `acquire`, `release`, `force_release`, `bind_agent`, `pause_for_human`, `resume_agent`, `resume_takeover`, `snapshot`, `exec`, `subscribe`). |
 | **Deletion test** | Deleting `LeaseManager` pushes lock checks into CLI, MCP, and GUI; deleting `PortAllocator` scatters port math across callers. | Deleting `Fleet` forces every frontend (`podra-cli`, `podra mcp`, `podra-app`) to re-implement takeover parking, RAM floors, zombie sweeping, and event fan-out. |
 | **Locality** | A bug in "human pauses agent while snapshot restore is mid-flight" spans 3 modules. | All lease, takeover barrier, RAM-floor, and snapshot invariants live in **one** module and are verified through **one** interface. |
 
@@ -97,6 +97,8 @@ flowchart TB
 ```rust
 #[async_trait]
 pub trait FleetControl: Send + Sync {
+    async fn spawn_idle_device(&self, spec: DeviceSpec) -> Result<DeviceSnapshot, PodraError>;
+    async fn stop_idle_device(&self, device_id: &DeviceId) -> Result<(), PodraError>;
     async fn list_devices(&self) -> Result<Vec<DeviceSnapshot>, PodraError>;
     async fn acquire(&self, req: AcquireRequest) -> Result<Lease, PodraError>;
     async fn release(&self, lease_id: &LeaseId) -> Result<(), PodraError>;
@@ -125,7 +127,7 @@ pub trait FleetControl: Send + Sync {
 **Interface Contract (Invariants, Ordering, Error Modes, Performance)**:
 1. **Single-owner lease invariant**: A device is in exactly one state: `Idle`, `AgentBound { lease_id, agent, expires_at_ms }`, or `HumanTakeover { paused_lease_id, agent, since_ms, takeover_id }`. Remaining lease TTL is held privately while paused and resumes upon `resume_agent` / `resume_takeover`.
 2. **Takeover barrier & human guard invariant**: When `exec` or `snapshot` arrives with `Target::Lease(lease_id)` while that device is in `HumanTakeover`, `Fleet` emits `AgentActionParked` and **parks** the call on an internal `tokio::sync::Notify` until `resume_agent` fires or `takeover_wait_timeout` elapses (returning `PodraError::PausedByHuman { device_id, since_ms }`). Calling `release(&lease_id)` during `HumanTakeover` is rejected immediately (before waiting on `op_lock`, and re-checked post-lock) with `PodraError::PausedByHuman` so a suspended agent cannot abort an active human takeover or terminate an ephemeral clone under inspection; authorized operator teardown during takeover uses `force_release(&lease_id)`. Human operations (`Target::Human(device_id)`) are permitted on `Idle` and `HumanTakeover` devices (marking the takeover as claimed so compensation using `ResumeMode::IfUnclaimed` fails with `TakeoverAlreadyClaimed` rather than waking an agent mid-workflow) and rejected with `PodraError::DeviceAlreadyLeased` while `AgentBound` (the human must call `pause_for_human` first). Per-device operation serialization prevents mid-flight backend overlap and event-order inversion.
-3. **Ephemeral cleanup invariant**: Releasing an ephemeral clone or expiring its TTL terminates the clone via `DeviceBackend::terminate`; only once `terminate` succeeds does `Fleet` release allocated ports and emit `LeaseChanged(Idle)` followed by `DeviceRemoved`. If `terminate` fails, allocated ports stay reserved and `DeviceRemoved` is not emitted so a live process cannot collide with a new clone.
+3. **Ephemeral vs. persistent idle cleanup invariant**: Releasing an ephemeral clone (`ephemeral: true`) or expiring its TTL terminates the clone via `DeviceBackend::terminate`; only once `terminate` succeeds does `Fleet` release allocated ports and emit `LeaseChanged(Idle)` followed by `DeviceRemoved`. User-spawned persistent idle devices (`spawn_idle_device`, `spawned: true, ephemeral: false`) survive `refresh_devices()` and return to `Idle` when an agent releases/disconnects; they are torn down only on explicit `stop_idle_device` (which rejects physical USB and leased/paused devices). If `terminate` fails, allocated ports stay reserved and `DeviceRemoved` is not emitted so a live process cannot collide with a new clone.
 4. **RAM-floor invariant**: `acquire` probes host available memory (via an injectable `MemoryProbe`, outside synchronous locks) against `config.host_ram_floor_bytes` plus in-flight clone reservations before spawning a new clone, failing fast with `PodraError::InsufficientHostMemory`.
 5. **Single-retry offline recovery & bounded op timeout invariant**: When `DeviceBackend::exec` or `DeviceBackend::snapshot` fails with a recoverable offline error (`PodraError::DeviceOffline`), `Fleet` invokes `DeviceBackend::health_recover` once and retries the operation once if `Healthy`/`Recovered`. Neither step runs once the device has been replaced under the same `DeviceId`: the operation then fails with `PodraError::DeviceNotFound` instead of reaching the replacement. Every backend call in `run_with_recovery` is bounded by `config.backend_op_timeout` so a wedged device never blocks `pause_for_human`, `force_release`, or TTL reaping indefinitely.
 6. **Audit event ordering**: Every state transition, parked call, and `Target::Lease` `exec`/`snapshot` call emits a strictly monotonically sequenced `FleetEvent` (`seq: u64`) covering `DeviceAdded`, `DeviceRemoved`, `LeaseChanged`, `TakeoverChanged`, `AgentActionParked`, `AgentActionStarted`, and `AgentActionFinished`. Direct human operations (`Target::Human`) execute immediately without emitting agent audit events.
@@ -149,7 +151,7 @@ pub trait FleetControl: Send + Sync {
 
   | Role | May |
   | --- | --- |
-  | `Human` | Everything, including `force_release`, `pause_for_human`, `resume_agent`, `resume_takeover`, and `Target::Human` operations. |
+  | `Human` | Everything, including `spawn_idle_device`, `stop_idle_device`, `force_release`, `pause_for_human`, `resume_agent`, `resume_takeover`, and `Target::Human` operations. |
   | `Agent` | `list_devices`, `subscribe`, `acquire`, and `bind_agent`; `exec`, `snapshot`, and `release` (refused during `HumanTakeover`) on leases it was granted through the daemon. |
   | `Observer` | `list_devices` and `subscribe` only. |
 

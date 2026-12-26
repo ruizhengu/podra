@@ -1100,6 +1100,13 @@ async fn dispatch_request(
 ) -> Result<DaemonResult, PodraError> {
     let fleet = ctx.fleet.as_ref();
     match request {
+        DaemonRequest::SpawnIdleDevice(spec) => {
+            Ok(DaemonResult::Device(fleet.spawn_idle_device(spec).await?))
+        }
+        DaemonRequest::StopIdleDevice { device_id } => {
+            fleet.stop_idle_device(&device_id).await?;
+            Ok(DaemonResult::Unit)
+        }
         DaemonRequest::ListDevices => {
             // Capture the ownership generation BEFORE reading Fleet inventory so concurrent
             // Acquire/BindAgent grants committed during this call are never pruned.

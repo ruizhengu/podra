@@ -19,6 +19,15 @@ use crate::types::{
 /// Seam 1: unified control-plane interface consumed by CLI, MCP, GUI, and daemon transport.
 #[async_trait]
 pub trait FleetControl: Send + Sync {
+    /// Spawns a persistent `Idle` device (not bound to any agent). If an agent later leases and
+    /// releases it, it returns to `Idle` rather than terminating; tear it down via
+    /// [`Self::stop_idle_device`].
+    async fn spawn_idle_device(&self, spec: DeviceSpec) -> Result<DeviceSnapshot, PodraError>;
+
+    /// Terminates and removes an `Idle` managed device (rejects physical USB devices and
+    /// actively leased/paused devices).
+    async fn stop_idle_device(&self, device_id: &DeviceId) -> Result<(), PodraError>;
+
     async fn list_devices(&self) -> Result<Vec<DeviceSnapshot>, PodraError>;
     async fn acquire(&self, req: AcquireRequest) -> Result<Lease, PodraError>;
     /// Releases an active lease. Refuses with [`PodraError::PausedByHuman`] while the device is
@@ -154,6 +163,9 @@ struct ManagedDevice {
     name: String,
     api_level: Option<u32>,
     ephemeral: bool,
+    /// `true` for clones spawned by `Fleet` (both ephemeral and persistent idle devices) so
+    /// `refresh_devices()` does not detach them when `backend.discover()` omits them.
+    spawned: bool,
     snapshots: Vec<String>,
     state: ManagedDeviceState,
     takeover_notify: Arc<Notify>,
@@ -674,7 +686,7 @@ impl<B: DeviceBackend + 'static> Fleet<B> {
                 .devices
                 .iter()
                 .filter_map(|(id, dev)| {
-                    if dev.ephemeral {
+                    if dev.ephemeral || dev.spawned {
                         return None;
                     }
                     match discovered_instances.get(id) {
@@ -779,6 +791,7 @@ impl<B: DeviceBackend + 'static> Fleet<B> {
                     name: dev.name,
                     api_level: dev.api_level,
                     ephemeral: false,
+                    spawned: false,
                     snapshots: dev.snapshots,
                     state: ManagedDeviceState::Idle,
                     takeover_notify: Arc::new(Notify::new()),
@@ -944,12 +957,10 @@ impl<B: DeviceBackend + 'static> Fleet<B> {
         })
     }
 
-    async fn acquire_ephemeral(
+    async fn spawn_managed_clone(
         &self,
-        agent: AgentIdentity,
         spec: DeviceSpec,
-        ttl_ms: u64,
-    ) -> Result<Lease, PodraError> {
+    ) -> Result<(crate::backend::SpawnedDevice, SpawnReservation), PodraError> {
         match spec.kind {
             None | Some(DeviceKind::AndroidEmulator) => {}
             Some(DeviceKind::AndroidUsb) => {
@@ -1056,9 +1067,6 @@ impl<B: DeviceBackend + 'static> Fleet<B> {
                 }
             };
             if let Err(Ok((spawned, reservation))) = tx.send(Ok((spawned, reservation))) {
-                // The caller cancelled `acquire` while `spawn_clone` was in flight; tear down the
-                // newly booted clone before releasing its ports, or quarantine its ports as an
-                // orphan clone if termination fails or times out.
                 let reserved_ports = reservation.ports;
                 let term_res =
                     tokio::time::timeout(terminate_timeout, backend.terminate(&spawned.handle))
@@ -1069,7 +1077,7 @@ impl<B: DeviceBackend + 'static> Fleet<B> {
                         tracing::warn!(
                             device_id = %spawned.handle.id,
                             error = %err,
-                            "failed to terminate clone after acquire was cancelled; quarantining ports"
+                            "failed to terminate clone after spawn was cancelled; quarantining ports"
                         );
                         true
                     }
@@ -1077,7 +1085,7 @@ impl<B: DeviceBackend + 'static> Fleet<B> {
                         tracing::warn!(
                             device_id = %spawned.handle.id,
                             timeout_ms = terminate_timeout.as_millis(),
-                            "timed out terminating clone after acquire was cancelled; quarantining ports"
+                            "timed out terminating clone after spawn was cancelled; quarantining ports"
                         );
                         true
                     }
@@ -1085,8 +1093,8 @@ impl<B: DeviceBackend + 'static> Fleet<B> {
                 if failed {
                     let mut state = crate::lock_unpoisoned(&state_for_spawn);
                     reservation.commit(&mut state);
-                    let orphan_id = state.next_orphan_id;
                     state.next_orphan_id = state.next_orphan_id.saturating_add(1);
+                    let orphan_id = state.next_orphan_id;
                     state.orphan_clones.push(OrphanClone {
                         id: orphan_id,
                         handle: spawned.handle,
@@ -1096,9 +1104,21 @@ impl<B: DeviceBackend + 'static> Fleet<B> {
             }
         });
 
-        let (spawned, reservation) = rx.await.map_err(|_| PodraError::Backend {
+        rx.await.map_err(|_| PodraError::Backend {
             message: "clone spawn task aborted unexpectedly".to_owned(),
-        })??;
+        })?
+    }
+
+    async fn commit_spawned_device<T, F>(
+        &self,
+        spawned: crate::backend::SpawnedDevice,
+        reservation: SpawnReservation,
+        ephemeral: bool,
+        on_commit: F,
+    ) -> Result<T, PodraError>
+    where
+        F: FnOnce(&mut FleetState, &mut ManagedDevice) -> T,
+    {
         let reserved_ports = reservation.ports;
         let device_id = spawned.handle.id.clone();
 
@@ -1128,46 +1148,41 @@ impl<B: DeviceBackend + 'static> Fleet<B> {
             });
 
             let Some(rejection) = rejection else {
-                let now = now_epoch_ms();
-                let expires_at_ms = now.saturating_add(ttl_ms);
-                let lease_id = LeaseId::generate();
-
                 reservation.commit(&mut state);
                 let generation = state.next_generation();
                 let op_lock = state.op_lock_for(&device_id);
-                let managed = ManagedDevice {
+                let mut managed = ManagedDevice {
                     generation,
                     handle: spawned.handle,
                     reserved_ports: Some(reserved_ports),
                     name: spawned.name,
                     api_level: spawned.api_level,
-                    ephemeral: true,
+                    ephemeral,
+                    spawned: true,
                     snapshots: spawned.snapshots,
-                    state: ManagedDeviceState::AgentBound {
-                        lease_id: lease_id.clone(),
-                        agent: agent.clone(),
-                        expires_at_ms,
-                    },
+                    state: ManagedDeviceState::Idle,
                     takeover_notify: Arc::new(Notify::new()),
                     op_lock,
                 };
-                let lease = managed.build_lease(lease_id.clone(), agent, now, expires_at_ms);
+                let output = on_commit(&mut state, &mut managed);
                 let snapshot = managed.snapshot();
                 let public_state = snapshot.state.clone();
+                let was_leased = !matches!(public_state, DeviceState::Idle);
                 state.devices.insert(device_id.clone(), managed);
-                state.lease_index.insert(lease_id, device_id.clone());
                 state.emit(
                     &self.event_tx,
                     FleetEventKind::DeviceAdded { device: snapshot },
                 );
-                state.emit(
-                    &self.event_tx,
-                    FleetEventKind::LeaseChanged {
-                        device_id,
-                        state: public_state,
-                    },
-                );
-                return Ok(lease);
+                if was_leased {
+                    state.emit(
+                        &self.event_tx,
+                        FleetEventKind::LeaseChanged {
+                            device_id,
+                            state: public_state,
+                        },
+                    );
+                }
+                return Ok(output);
             };
 
             // The clone cannot be tracked (colliding DeviceId, invalid metadata, or a full
@@ -1193,6 +1208,31 @@ impl<B: DeviceBackend + 'static> Fleet<B> {
             );
         }
         Err(rejection)
+    }
+
+    async fn acquire_ephemeral(
+        &self,
+        agent: AgentIdentity,
+        spec: DeviceSpec,
+        ttl_ms: u64,
+    ) -> Result<Lease, PodraError> {
+        let (spawned, reservation) = self.spawn_managed_clone(spec).await?;
+        self.commit_spawned_device(spawned, reservation, true, |state, managed| {
+            let now = now_epoch_ms();
+            let expires_at_ms = now.saturating_add(ttl_ms);
+            let lease_id = LeaseId::generate();
+            managed.state = ManagedDeviceState::AgentBound {
+                lease_id: lease_id.clone(),
+                agent: agent.clone(),
+                expires_at_ms,
+            };
+            let lease = managed.build_lease(lease_id.clone(), agent, now, expires_at_ms);
+            state
+                .lease_index
+                .insert(lease_id, managed.handle.id.clone());
+            lease
+        })
+        .await
     }
 
     async fn acquire_existing_idle(
@@ -1924,6 +1964,87 @@ impl<B: DeviceBackend + 'static> Fleet<B> {
 
 #[async_trait]
 impl<B: DeviceBackend + 'static> FleetControl for Fleet<B> {
+    async fn spawn_idle_device(&self, spec: DeviceSpec) -> Result<DeviceSnapshot, PodraError> {
+        spec.validate()?;
+        self.ensure_initial_discovery().await?;
+
+        let (spawned, reservation) = self.spawn_managed_clone(spec).await?;
+        self.commit_spawned_device(spawned, reservation, false, |_state, managed| {
+            managed.snapshot()
+        })
+        .await
+    }
+
+    async fn stop_idle_device(&self, device_id: &DeviceId) -> Result<(), PodraError> {
+        self.ensure_initial_discovery().await?;
+        let op_lock = {
+            let state = self.lock_state();
+            let dev = state
+                .devices
+                .get(device_id)
+                .ok_or_else(|| PodraError::DeviceNotFound {
+                    device_id: device_id.clone(),
+                })?;
+            if dev.handle.kind == DeviceKind::AndroidUsb {
+                return Err(PodraError::UnsupportedOnPhysicalDevice {
+                    operation: "stop_idle_device".to_owned(),
+                });
+            }
+            Arc::clone(&dev.op_lock)
+        };
+
+        let op_guard = op_lock.lock_owned().await;
+        let handle = {
+            let mut state = self.lock_state();
+            state.expire_non_ephemeral_device(&self.event_tx, device_id, now_epoch_ms());
+            let dev = state
+                .devices
+                .get(device_id)
+                .ok_or_else(|| PodraError::DeviceNotFound {
+                    device_id: device_id.clone(),
+                })?;
+            if dev.handle.kind == DeviceKind::AndroidUsb {
+                return Err(PodraError::UnsupportedOnPhysicalDevice {
+                    operation: "stop_idle_device".to_owned(),
+                });
+            }
+            match &dev.state {
+                ManagedDeviceState::Idle => dev.handle.clone(),
+                ManagedDeviceState::AgentBound { .. } => {
+                    return Err(PodraError::DeviceAlreadyLeased {
+                        device_id: device_id.clone(),
+                    });
+                }
+                ManagedDeviceState::HumanTakeover { since_ms, .. } => {
+                    return Err(PodraError::PausedByHuman {
+                        device_id: device_id.clone(),
+                        since_ms: *since_ms,
+                    });
+                }
+            }
+        };
+
+        self.terminate_if_present(&handle).await?;
+
+        {
+            let mut state = self.lock_state();
+            if let Some(removed) = state.devices.remove(device_id) {
+                state.release_ports(&removed.handle, removed.reserved_ports);
+                state.emit(
+                    &self.event_tx,
+                    FleetEventKind::DeviceRemoved {
+                        device_id: device_id.clone(),
+                        reason: "stopped".to_owned(),
+                    },
+                );
+                drop(removed.op_lock);
+                state.prune_unused_op_locks();
+            }
+        }
+        drop(op_guard);
+        Ok(())
+    }
+
     async fn list_devices(&self) -> Result<Vec<DeviceSnapshot>, PodraError> {
         self.ensure_initial_discovery().await?;
         let mut state = self.lock_state();
