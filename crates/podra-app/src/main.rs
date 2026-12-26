@@ -84,7 +84,9 @@ fn main() {
     ) = if demo_mode {
         rt.block_on(build_demo_state())
     } else {
-        let socket_path = custom_socket.unwrap_or_else(|| FleetConfig::default().socket_path);
+        let socket_path = custom_socket
+            .clone()
+            .unwrap_or_else(|| FleetConfig::default().socket_path);
         let label = socket_path.display().to_string();
         let podra_bin = resolve_podra_cli_binary();
         let available = SystemMemoryProbe.available_bytes();
@@ -119,6 +121,11 @@ fn main() {
         (client, video, store, label)
     };
 
+    let custom_socket_for_win = if demo_mode {
+        None
+    } else {
+        custom_socket.clone()
+    };
     let rt_handle = rt.handle().clone();
     application().run(move |cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(1440.0), px(900.0)), cx);
@@ -126,6 +133,7 @@ fn main() {
         let video_for_win = Arc::clone(&frame_source);
         let store_for_win = initial_store.clone();
         let label_for_win = socket_label.clone();
+        let socket_for_win = custom_socket_for_win.clone();
         let rt_for_win = rt_handle.clone();
 
         cx.open_window(
@@ -141,6 +149,7 @@ fn main() {
                         rt_for_win,
                         store_for_win,
                         label_for_win,
+                        socket_for_win,
                     );
                     view.start_event_loop(cx);
                     view

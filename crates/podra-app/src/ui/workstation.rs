@@ -30,6 +30,7 @@ pub struct PodraWorkstation {
     rt: tokio::runtime::Handle,
     store: AppStore,
     socket_label: SharedString,
+    custom_socket: Option<std::path::PathBuf>,
     streams: std::collections::HashMap<DeviceId, (StreamId, QualityTier)>,
     dark_mode_state: std::collections::HashMap<DeviceId, bool>,
     add_agent_open: bool,
@@ -43,6 +44,7 @@ impl PodraWorkstation {
         rt: tokio::runtime::Handle,
         initial_store: AppStore,
         socket_label: impl Into<SharedString>,
+        custom_socket: Option<std::path::PathBuf>,
     ) -> Self {
         Self {
             fleet,
@@ -50,6 +52,7 @@ impl PodraWorkstation {
             rt,
             store: initial_store,
             socket_label: socket_label.into(),
+            custom_socket,
             streams: std::collections::HashMap::new(),
             dark_mode_state: std::collections::HashMap::new(),
             add_agent_open: false,
@@ -278,11 +281,13 @@ impl PodraWorkstation {
         };
         let rt = self.rt.clone();
         let podra_bin = resolve_podra_cli_binary();
+        let custom_socket = self.custom_socket.clone();
         cx.spawn(async move |this, cx| {
             let home_for_detect = home_dir.clone();
             let res = rt
                 .spawn_blocking(move || {
-                    let path = enable_podra_mcp(kind, &home_dir, &podra_bin)?;
+                    let path =
+                        enable_podra_mcp(kind, &home_dir, &podra_bin, custom_socket.as_deref())?;
                     let updated_clients = detect_mcp_clients(&home_for_detect);
                     Ok::<_, podra_core::PodraError>((path, updated_clients))
                 })

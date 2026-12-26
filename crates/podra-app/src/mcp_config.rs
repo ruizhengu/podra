@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use podra_core::PodraError;
 use serde_json::{Map, Value, json};
+use toml_edit::{Array, DocumentMut, Item, Table, value};
 use uuid::Uuid;
 
 /// External AI coding agent / IDE clients that can be wired to `podra mcp` in one click.
@@ -122,12 +123,14 @@ pub fn detect_mcp_clients(home_dir: &Path) -> Vec<McpClientStatus> {
 }
 
 /// Idempotently registers `podra mcp` in the target client's config file without clobbering
-/// existing user settings. Preserves symlinks and existing file permissions (defaulting new files
-/// to `0o600` on Unix) and writes atomically via a temporary sibling file.
+/// existing user settings. When `custom_socket` is `Some`, includes `--socket <path>` so external
+/// agents connect to the exact daemon shown in the workstation. Preserves symlinks and existing
+/// file permissions (defaulting new files to `0o600` on Unix) and writes atomically.
 pub fn enable_podra_mcp(
     kind: McpClientKind,
     home_dir: &Path,
     podra_bin: &Path,
+    custom_socket: Option<&Path>,
 ) -> Result<PathBuf, PodraError> {
     let config_path = kind.config_path(home_dir);
     let write_target = resolve_write_target(&config_path)?;
@@ -141,29 +144,46 @@ pub fn enable_podra_mcp(
     }
 
     let podra_cmd = podra_bin.to_string_lossy().into_owned();
+    let mcp_args = build_mcp_args(custom_socket);
     let updated = match kind.format() {
-        McpConfigFormat::CodexToml => merge_codex_toml(&write_target, &podra_cmd)?,
-        McpConfigFormat::OpenCodeJson => merge_json_mcp(
-            &write_target,
-            "mcp",
-            json!({
-                "type": "local",
-                "command": [podra_cmd, "mcp"],
-                "enabled": true
-            }),
-        )?,
+        McpConfigFormat::CodexToml => merge_codex_toml(&write_target, &podra_cmd, &mcp_args)?,
+        McpConfigFormat::OpenCodeJson => {
+            let mut command = Vec::with_capacity(1 + mcp_args.len());
+            command.push(podra_cmd);
+            command.extend(mcp_args);
+            merge_json_mcp(
+                &write_target,
+                "mcp",
+                json!({
+                    "type": "local",
+                    "command": command,
+                    "enabled": true
+                }),
+            )?
+        }
         McpConfigFormat::StandardJson { servers_key } => merge_json_mcp(
             &write_target,
             servers_key,
             json!({
                 "command": podra_cmd,
-                "args": ["mcp"]
+                "args": mcp_args
             }),
         )?,
     };
 
     write_atomic(&write_target, updated.as_bytes())?;
     Ok(config_path)
+}
+
+fn build_mcp_args(custom_socket: Option<&Path>) -> Vec<String> {
+    match custom_socket {
+        Some(sock) => vec![
+            "--socket".to_owned(),
+            sock.to_string_lossy().into_owned(),
+            "mcp".to_owned(),
+        ],
+        None => vec!["mcp".to_owned()],
+    }
 }
 
 fn is_podra_enabled(kind: McpClientKind, config_path: &Path) -> bool {
@@ -173,17 +193,37 @@ fn is_podra_enabled(kind: McpClientKind, config_path: &Path) -> bool {
     let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
     match kind.format() {
         McpConfigFormat::CodexToml => clean
-            .lines()
-            .filter_map(parse_toml_table_header)
-            .any(is_podra_codex_table),
+            .parse::<DocumentMut>()
+            .ok()
+            .and_then(|doc| {
+                let table = doc.get("mcp_servers")?.get("podra")?.as_table_like()?;
+                let cmd = table.get("command")?.as_str()?;
+                let enabled = table.get("enabled").and_then(Item::as_bool).unwrap_or(true);
+                Some(enabled && !cmd.trim().is_empty())
+            })
+            .unwrap_or(false),
         McpConfigFormat::OpenCodeJson => serde_json::from_str::<Value>(clean)
             .ok()
-            .and_then(|v| v.get("mcp")?.get("podra").cloned())
-            .is_some(),
+            .and_then(|v| {
+                let obj = v.get("mcp")?.get("podra")?.as_object()?;
+                if obj.get("enabled").and_then(Value::as_bool) == Some(false) {
+                    return Some(false);
+                }
+                let has_cmd = obj
+                    .get("command")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| !arr.is_empty());
+                Some(has_cmd)
+            })
+            .unwrap_or(false),
         McpConfigFormat::StandardJson { servers_key } => serde_json::from_str::<Value>(clean)
             .ok()
-            .and_then(|v| v.get(servers_key)?.get("podra").cloned())
-            .is_some(),
+            .and_then(|v| {
+                let obj = v.get(servers_key)?.get("podra")?.as_object()?;
+                let cmd = obj.get("command")?.as_str()?;
+                Some(!cmd.trim().is_empty())
+            })
+            .unwrap_or(false),
     }
 }
 
@@ -236,61 +276,55 @@ fn merge_json_mcp(
     Ok(pretty)
 }
 
-/// Parses a TOML `[table]` or `[[array_table]]` header line while stripping trailing `#` comments.
-fn parse_toml_table_header(line: &str) -> Option<&str> {
-    let trimmed = line.trim();
-    if !trimmed.starts_with('[') {
-        return None;
-    }
-    let without_comment = trimmed.split('#').next().unwrap_or(trimmed).trim();
-    if let Some(inner) = without_comment
-        .strip_prefix("[[")
-        .and_then(|s| s.strip_suffix("]]"))
-    {
-        return Some(inner.trim());
-    }
-    without_comment
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .map(str::trim)
-}
-
-fn is_podra_codex_table(header: &str) -> bool {
-    header == "mcp_servers.podra" || header.starts_with("mcp_servers.podra.")
-}
-
-fn merge_codex_toml(config_path: &Path, podra_cmd: &str) -> Result<String, PodraError> {
-    let existing = if config_path.is_file() {
-        fs::read_to_string(config_path).map_err(|err| PodraError::Transport {
+fn merge_codex_toml(
+    config_path: &Path,
+    podra_cmd: &str,
+    mcp_args: &[String],
+) -> Result<String, PodraError> {
+    let mut doc: DocumentMut = if config_path.is_file() {
+        let raw = fs::read_to_string(config_path).map_err(|err| PodraError::Transport {
             message: format!("failed to read {}: {err}", config_path.display()),
-        })?
+        })?;
+        let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+        clean
+            .parse::<DocumentMut>()
+            .map_err(|err| PodraError::Protocol {
+                message: format!("failed to parse TOML in {}: {err}", config_path.display()),
+            })?
     } else {
-        String::new()
+        DocumentMut::new()
     };
-    let clean = existing.strip_prefix('\u{feff}').unwrap_or(&existing);
 
-    // Remove any previous `[mcp_servers.podra]` (and subtables) before appending the current block.
-    let mut kept_lines = Vec::new();
-    let mut skipping_podra = false;
-    for line in clean.lines() {
-        if let Some(header) = parse_toml_table_header(line) {
-            skipping_podra = is_podra_codex_table(header);
-        }
-        if !skipping_podra {
-            kept_lines.push(line);
-        }
-    }
-    while kept_lines.last().is_some_and(|l| l.trim().is_empty()) {
-        kept_lines.pop();
+    if !doc.contains_key("mcp_servers") {
+        let mut servers = Table::new();
+        servers.set_implicit(true);
+        doc["mcp_servers"] = Item::Table(servers);
     }
 
-    let escaped_cmd = podra_cmd.replace('\\', "\\\\").replace('"', "\\\"");
-    let block = format!("[mcp_servers.podra]\ncommand = \"{escaped_cmd}\"\nargs = [\"mcp\"]\n");
-    if kept_lines.is_empty() {
-        Ok(block)
-    } else {
-        Ok(format!("{}\n\n{block}", kept_lines.join("\n")))
+    let servers_table =
+        doc["mcp_servers"]
+            .as_table_like_mut()
+            .ok_or_else(|| PodraError::Protocol {
+                message: format!(
+                    "expected `mcp_servers` to be a TOML table in {}",
+                    config_path.display()
+                ),
+            })?;
+
+    let mut podra_table = Table::new();
+    podra_table["command"] = value(podra_cmd);
+    let mut args_array = Array::new();
+    for arg in mcp_args {
+        args_array.push(arg.as_str());
     }
+    podra_table["args"] = value(args_array);
+    servers_table.insert("podra", Item::Table(podra_table));
+
+    let mut out = doc.to_string();
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    Ok(out)
 }
 
 /// If `path` is a symlink (e.g. managed by Stow/Chezmoi), resolves to its real target so atomic

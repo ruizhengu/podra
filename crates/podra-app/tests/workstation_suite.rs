@@ -271,10 +271,10 @@ fn mcp_config_detects_and_enables_clients_idempotently_without_clobbering() {
     assert!(!claude_before.enabled);
 
     for kind in McpClientKind::ALL {
-        let written = enable_podra_mcp(kind, home.path(), podra_bin).expect("enable mcp");
+        let written = enable_podra_mcp(kind, home.path(), podra_bin, None).expect("enable mcp");
         assert!(written.is_file());
         // Calling a second time must remain idempotent.
-        enable_podra_mcp(kind, home.path(), podra_bin).expect("enable mcp idempotent");
+        enable_podra_mcp(kind, home.path(), podra_bin, None).expect("enable mcp idempotent");
     }
 
     let after = detect_mcp_clients(home.path());
@@ -319,7 +319,8 @@ fn mcp_config_preserves_permissions_symlinks_bom_and_toml_inline_comments() {
             .expect("symlink claude.json");
     }
 
-    enable_podra_mcp(McpClientKind::ClaudeCode, home.path(), podra_bin).expect("enable claude");
+    enable_podra_mcp(McpClientKind::ClaudeCode, home.path(), podra_bin, None)
+        .expect("enable claude");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -338,28 +339,78 @@ fn mcp_config_preserves_permissions_symlinks_bom_and_toml_inline_comments() {
         assert_eq!(mode, 0o600, "0o600 permissions must be preserved");
     }
 
-    // 2. Codex TOML with inline comments on headers must not clobber subsequent tables.
+    // 2. Codex TOML with quoted keys, quoted `#`, and inline comments must remain valid TOML.
     std::fs::create_dir_all(home.path().join(".codex")).expect("mkdir codex");
     std::fs::write(
         home.path().join(".codex/config.toml"),
-        "[mcp_servers.podra] # old comment\ncommand = \"old\"\n\n[mcp_servers.other] # keep me\ncommand = \"other-mcp\"\n",
+        "[mcp_servers.\"podra\"] # old quoted key\ncommand = \"old\"\n\n[mcp_servers.\"other#prod\"] # keep me\ncommand = \"other-mcp\"\n",
     )
     .expect("write codex");
 
-    enable_podra_mcp(McpClientKind::Codex, home.path(), podra_bin).expect("enable codex");
+    let custom_sock = std::path::Path::new("/tmp/custom-podra.sock");
+    enable_podra_mcp(
+        McpClientKind::Codex,
+        home.path(),
+        podra_bin,
+        Some(custom_sock),
+    )
+    .expect("enable codex");
     let codex_toml =
         std::fs::read_to_string(home.path().join(".codex/config.toml")).expect("read codex");
-    assert!(
-        codex_toml.contains("[mcp_servers.other] # keep me"),
-        "subsequent commented table must be preserved: {codex_toml}"
+    let parsed: toml_edit::DocumentMut = codex_toml.parse().expect("valid TOML output");
+    assert_eq!(
+        parsed["mcp_servers"]["other#prod"]["command"].as_str(),
+        Some("other-mcp"),
+        "quoted `#` table must be preserved"
     );
-    assert!(codex_toml.contains("command = \"other-mcp\""));
-    assert_eq!(codex_toml.matches("[mcp_servers.podra]").count(), 1);
+    assert_eq!(
+        parsed["mcp_servers"]["podra"]["command"].as_str(),
+        Some("/usr/local/bin/podra")
+    );
+    assert_eq!(
+        parsed["mcp_servers"]["podra"]["args"]
+            .as_array()
+            .expect("args array")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect::<Vec<_>>(),
+        vec!["--socket", "/tmp/custom-podra.sock", "mcp"]
+    );
     assert!(
         detect_mcp_clients(home.path())
             .into_iter()
             .find(|c| c.kind == McpClientKind::Codex)
             .expect("codex")
+            .enabled
+    );
+
+    // 3. Disabled OpenCode entries and null JSON entries must not report enabled.
+    std::fs::create_dir_all(home.path().join(".config/opencode")).expect("mkdir opencode");
+    std::fs::write(
+        home.path().join(".config/opencode/opencode.json"),
+        r#"{"mcp":{"podra":{"type":"local","command":["podra","mcp"],"enabled":false}}}"#,
+    )
+    .expect("write disabled opencode");
+    std::fs::create_dir_all(home.path().join(".cursor")).expect("mkdir cursor");
+    std::fs::write(
+        home.path().join(".cursor/mcp.json"),
+        r#"{"mcpServers":{"podra":null}}"#,
+    )
+    .expect("write null cursor");
+
+    let statuses = detect_mcp_clients(home.path());
+    assert!(
+        !statuses
+            .iter()
+            .find(|c| c.kind == McpClientKind::OpenCode)
+            .expect("opencode")
+            .enabled
+    );
+    assert!(
+        !statuses
+            .iter()
+            .find(|c| c.kind == McpClientKind::Cursor)
+            .expect("cursor")
             .enabled
     );
 }
