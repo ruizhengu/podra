@@ -414,3 +414,207 @@ fn mcp_config_preserves_permissions_symlinks_bom_and_toml_inline_comments() {
             .enabled
     );
 }
+
+#[tokio::test]
+async fn fake_agent_runtime_and_app_store_correlate_with_fleet_without_duplicate_rows() {
+    use podra_app::agent::{
+        AgentRuntime, AgentRuntimeKind, AgentSessionEvent, AgentSessionSpec, FakeAgentRuntime,
+    };
+    use podra_app::store::ChatRole;
+
+    let backend = Arc::new(FakeDeviceBackend::new());
+    let fleet = Arc::new(Fleet::with_memory_probe(
+        backend,
+        FleetConfig::default(),
+        Arc::new(FakeMemoryProbe::new(34 * GIB)),
+    ));
+    let mut fleet_rx = fleet.subscribe().await.expect("subscribe");
+    let mut store = AppStore::new(48 * GIB, 34 * GIB);
+
+    let fleet_ctrl: Arc<dyn FleetControl> = fleet.clone();
+    let runtime = FakeAgentRuntime::with_fleet(fleet_ctrl);
+    let spec = AgentSessionSpec {
+        runtime: AgentRuntimeKind::GeminiCli,
+        label: "Gemini · demo".to_owned(),
+        workspace_dir: None,
+        podra_bin: std::path::PathBuf::from("/usr/local/bin/podra"),
+        custom_socket: None,
+    };
+
+    let mut handle = runtime.start_session(spec.clone()).await.expect("start");
+    let sid = handle.session_id.clone();
+    let ws_label = spec.display_workspace(&handle.workspace_dir);
+    store.register_in_app_session(sid.clone(), handle.runtime, handle.label.clone(), ws_label);
+    assert_eq!(store.total_agent_count(), 1);
+    assert_eq!(store.external_agents().len(), 0);
+
+    store.push_user_prompt(&sid, "Open Settings and take a screenshot".to_owned());
+    runtime
+        .send_prompt(&sid, "Open Settings and take a screenshot".to_owned())
+        .await
+        .expect("send_prompt");
+
+    // Drain agent events until TurnFinished arrives.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let ev = tokio::time::timeout_at(deadline, handle.events.recv())
+            .await
+            .expect("timed out waiting for fake agent event")
+            .expect("agent event channel open");
+        let done = matches!(ev, AgentSessionEvent::TurnFinished);
+        store.apply_agent_event(&sid, ev);
+        if done {
+            break;
+        }
+    }
+    drain_events(&mut fleet_rx, &mut store);
+
+    // Correlation: Fleet acquired a device for "Gemini · demo", so fleet_row_for_session
+    // finds it AND external_agents() excludes it (no duplicate row!).
+    let session = store
+        .in_app_sessions
+        .iter()
+        .find(|s| s.id == sid)
+        .expect("session present");
+    assert!(!session.is_streaming);
+    assert!(session.messages.iter().any(|m| m.role == ChatRole::User));
+    assert!(
+        session
+            .messages
+            .iter()
+            .any(|m| m.role == ChatRole::Assistant && !m.text.is_empty())
+    );
+    let correlated = store
+        .fleet_row_for_session(session)
+        .expect("correlated fleet row");
+    assert!(correlated.bound_device.is_some());
+    assert_eq!(store.external_agents().len(), 0);
+    assert_eq!(store.total_agent_count(), 1);
+
+    // Human takeover reflects on the correlated session row.
+    let bound_dev = correlated.bound_device.clone().expect("bound device");
+    fleet.pause_for_human(&bound_dev).await.expect("pause");
+    drain_events(&mut fleet_rx, &mut store);
+    assert!(matches!(
+        store
+            .fleet_row_for_session(&store.in_app_sessions[0])
+            .expect("correlated")
+            .status,
+        AgentStatus::Paused { .. }
+    ));
+
+    // Hand back and stop the session -> releases the Fleet lease cleanly.
+    fleet.resume_agent(&bound_dev).await.expect("resume");
+    runtime.stop_session(&sid).await.expect("stop");
+    store.remove_in_app_session(&sid);
+    drain_events(&mut fleet_rx, &mut store);
+    assert_eq!(store.total_agent_count(), 0);
+    assert_eq!(store.wall_devices().len(), 0);
+}
+
+#[test]
+fn parse_ndjson_event_normalizes_gemini_claude_codex_and_opencode_streams() {
+    use podra_app::agent::{
+        AgentRuntimeKind, AgentSessionEvent, ToolActivityStatus, parse_ndjson_event,
+    };
+
+    // Gemini CLI stream-json
+    assert_eq!(
+        parse_ndjson_event(
+            AgentRuntimeKind::GeminiCli,
+            r#"{"type":"init","session_id":"gem-123"}"#,
+        ),
+        vec![AgentSessionEvent::SessionReady {
+            provider_session_id: Some("gem-123".to_owned()),
+        }]
+    );
+    assert_eq!(
+        parse_ndjson_event(
+            AgentRuntimeKind::GeminiCli,
+            r#"{"type":"message","role":"assistant","content":"Checking the screen","delta":true}"#,
+        ),
+        vec![AgentSessionEvent::AssistantDelta {
+            text: "Checking the screen".to_owned(),
+        }]
+    );
+    assert_eq!(
+        parse_ndjson_event(
+            AgentRuntimeKind::GeminiCli,
+            r#"{"type":"tool_use","tool_name":"podra_screenshot"}"#,
+        ),
+        vec![AgentSessionEvent::ToolActivity {
+            name: "podra_screenshot".to_owned(),
+            status: ToolActivityStatus::Running,
+        }]
+    );
+    assert_eq!(
+        parse_ndjson_event(
+            AgentRuntimeKind::GeminiCli,
+            r#"{"type":"result","status":"success"}"#,
+        ),
+        vec![AgentSessionEvent::TurnFinished]
+    );
+
+    // Claude Code stream-json
+    assert_eq!(
+        parse_ndjson_event(
+            AgentRuntimeKind::ClaudeCode,
+            r#"{"type":"system","subtype":"init","session_id":"cld-456"}"#,
+        ),
+        vec![AgentSessionEvent::SessionReady {
+            provider_session_id: Some("cld-456".to_owned()),
+        }]
+    );
+    let claude_assistant = parse_ndjson_event(
+        AgentRuntimeKind::ClaudeCode,
+        r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Launching app"},{"type":"tool_use","name":"podra_tap"}]}}"#,
+    );
+    assert_eq!(
+        claude_assistant,
+        vec![
+            AgentSessionEvent::AssistantDelta {
+                text: "Launching app".to_owned(),
+            },
+            AgentSessionEvent::ToolActivity {
+                name: "podra_tap".to_owned(),
+                status: ToolActivityStatus::Running,
+            },
+        ]
+    );
+
+    // Codex exec --json
+    assert_eq!(
+        parse_ndjson_event(
+            AgentRuntimeKind::Codex,
+            r#"{"type":"thread.started","thread_id":"cdx-789"}"#,
+        ),
+        vec![AgentSessionEvent::SessionReady {
+            provider_session_id: Some("cdx-789".to_owned()),
+        }]
+    );
+    assert_eq!(
+        parse_ndjson_event(
+            AgentRuntimeKind::Codex,
+            r#"{"type":"item.completed","item":{"type":"agent_message","text":"Done checking login"}}"#,
+        ),
+        vec![AgentSessionEvent::AssistantDelta {
+            text: "Done checking login".to_owned(),
+        }]
+    );
+
+    // OpenCode run --format json
+    assert_eq!(
+        parse_ndjson_event(
+            AgentRuntimeKind::OpenCode,
+            r#"{"type":"text","sessionID":"oc-012","part":{"text":"Inspecting hierarchy"}}"#,
+        ),
+        vec![
+            AgentSessionEvent::SessionReady {
+                provider_session_id: Some("oc-012".to_owned()),
+            },
+            AgentSessionEvent::AssistantDelta {
+                text: "Inspecting hierarchy".to_owned(),
+            },
+        ]
+    );
+}

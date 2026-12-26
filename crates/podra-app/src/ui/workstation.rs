@@ -1,77 +1,121 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, Context, IntoElement, MouseButton, SharedString, Window, div, prelude::*, px,
+    AnyElement, Context, Entity, IntoElement, MouseButton, PathPromptOptions, SharedString, Window,
+    div, prelude::*, px,
 };
 use podra_core::{
     AgentIdentity, DeviceId, DeviceKind, DeviceOp, DeviceSnapshot, DeviceSpec, DeviceState,
     FleetControl, SnapshotOp, Target,
 };
 
+use crate::agent::{
+    AgentRuntime, AgentRuntimeAvailability, AgentRuntimeKind, AgentSessionId, AgentSessionSpec,
+    detect_installed_runtimes,
+};
 use crate::mcp_config::{
     McpClientKind, McpClientStatus, detect_mcp_clients, enable_podra_mcp, resolve_podra_cli_binary,
 };
-use crate::store::{ActionEntryState, AgentRow, AgentStatus, AppStore};
+use crate::store::AppStore;
+use crate::ui::prompt_input::{PromptInput, PromptSubmitted};
 use crate::ui::theme::{
-    AMBER_DOT, AMBER_RING, AMBER_TEXT, AMBER_TINT, BG_CANVAS, BG_CHROME, BG_HOVER, BG_PILL,
-    BG_SCREEN_RECESS, BORDER_BEZEL, BORDER_HAIRLINE, BTN_PRIMARY_BG, BTN_PRIMARY_FG, EMERALD_DOT,
-    ERROR_TEXT, TEXT_MUTED, TEXT_PRIMARY, TEXT_SUBTLE, color,
+    AMBER_DOT, AMBER_RING, AMBER_TEXT, BG_CANVAS, BG_CHROME, BG_PILL, BG_SCREEN_RECESS,
+    BORDER_BEZEL, BORDER_HAIRLINE, BTN_PRIMARY_BG, BTN_PRIMARY_FG, EMERALD_DOT, ERROR_TEXT,
+    TEXT_MUTED, TEXT_PRIMARY, TEXT_SUBTLE, color,
 };
 use crate::video::{FrameSource, InputEvent, QualityTier, StreamId, StreamTarget};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AddAgentTab {
+    NewSession,
+    ExternalIde,
+}
+
 /// Main native macOS GPUI Workstation view implementing `.stitch/DESIGN.md`.
 ///
-/// Thin reactive presentation shell: subscribes to `FleetControl` events via [`AppStore`]
-/// and delegates every user click (`+ Clone`, `Take Over`, `Save Snapshot`, `Hand Back`,
-/// quick device pills, screen touch) to `FleetControl` / `FrameSource`.
+/// Thin reactive presentation shell: subscribes to `FleetControl` and `AgentRuntime` events via
+/// [`AppStore`] and delegates every user click to `FleetControl`, `FrameSource`, or `AgentRuntime`.
 pub struct PodraWorkstation {
     fleet: Arc<dyn FleetControl>,
     frame_source: Arc<dyn FrameSource>,
+    agent_runtime: Arc<dyn AgentRuntime>,
     rt: tokio::runtime::Handle,
-    store: AppStore,
+    pub(super) store: AppStore,
     socket_label: SharedString,
-    custom_socket: Option<std::path::PathBuf>,
+    custom_socket: Option<PathBuf>,
     streams: std::collections::HashMap<DeviceId, (StreamId, QualityTier)>,
     dark_mode_state: std::collections::HashMap<DeviceId, bool>,
-    add_agent_open: bool,
-    mcp_clients: Vec<McpClientStatus>,
+    pub(super) add_agent_open: bool,
+    pub(super) add_agent_tab: AddAgentTab,
+    pub(super) selected_runtime: AgentRuntimeKind,
+    pub(super) selected_workspace: Option<PathBuf>,
+    pub(super) agent_runtimes: Vec<AgentRuntimeAvailability>,
+    pub(super) mcp_clients: Vec<McpClientStatus>,
+    pub(super) prompt_input: Entity<PromptInput>,
+}
+
+/// Injected runtime seams and initial state for [`PodraWorkstation`].
+pub struct WorkstationDeps {
+    pub fleet: Arc<dyn FleetControl>,
+    pub frame_source: Arc<dyn FrameSource>,
+    pub agent_runtime: Arc<dyn AgentRuntime>,
+    pub rt: tokio::runtime::Handle,
+    pub initial_store: AppStore,
+    pub socket_label: SharedString,
+    pub custom_socket: Option<PathBuf>,
 }
 
 impl PodraWorkstation {
-    pub fn new(
-        fleet: Arc<dyn FleetControl>,
-        frame_source: Arc<dyn FrameSource>,
-        rt: tokio::runtime::Handle,
-        initial_store: AppStore,
-        socket_label: impl Into<SharedString>,
-        custom_socket: Option<std::path::PathBuf>,
-    ) -> Self {
+    pub fn new(deps: WorkstationDeps, cx: &mut Context<Self>) -> Self {
+        let prompt_input =
+            cx.new(|cx| PromptInput::new("Ask agent to test or drive a device…", cx));
+        cx.subscribe(
+            &prompt_input,
+            |view: &mut Self, _, ev: &PromptSubmitted, cx| {
+                view.on_send_agent_prompt(ev.text.clone(), cx);
+            },
+        )
+        .detach();
+
         Self {
-            fleet,
-            frame_source,
-            rt,
-            store: initial_store,
-            socket_label: socket_label.into(),
-            custom_socket,
+            fleet: deps.fleet,
+            frame_source: deps.frame_source,
+            agent_runtime: deps.agent_runtime,
+            rt: deps.rt,
+            store: deps.initial_store,
+            socket_label: deps.socket_label,
+            custom_socket: deps.custom_socket,
             streams: std::collections::HashMap::new(),
             dark_mode_state: std::collections::HashMap::new(),
             add_agent_open: false,
+            add_agent_tab: AddAgentTab::NewSession,
+            selected_runtime: AgentRuntimeKind::GeminiCli,
+            selected_workspace: None,
+            agent_runtimes: Vec::new(),
             mcp_clients: Vec::new(),
+            prompt_input,
         }
     }
 
     fn refresh_mcp_clients_async(&mut self, cx: &mut Context<Self>) {
-        let Some(home_dir) = dirs::home_dir() else {
-            return;
-        };
+        let home_dir = dirs::home_dir();
         let rt = self.rt.clone();
         cx.spawn(async move |this, cx| {
-            if let Ok(clients) = rt
-                .spawn_blocking(move || detect_mcp_clients(&home_dir))
+            if let Ok((clients, runtimes)) = rt
+                .spawn_blocking(move || {
+                    let clients = home_dir
+                        .as_deref()
+                        .map(detect_mcp_clients)
+                        .unwrap_or_default();
+                    let runtimes = detect_installed_runtimes();
+                    (clients, runtimes)
+                })
                 .await
             {
                 let _ = this.update(cx, |view, cx| {
                     view.mcp_clients = clients;
+                    view.agent_runtimes = runtimes;
                     cx.notify();
                 });
             }
@@ -262,7 +306,7 @@ impl PodraWorkstation {
         });
     }
 
-    fn on_toggle_add_agent(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn on_toggle_add_agent(&mut self, cx: &mut Context<Self>) {
         self.add_agent_open = !self.add_agent_open;
         if self.add_agent_open {
             self.refresh_mcp_clients_async(cx);
@@ -270,7 +314,156 @@ impl PodraWorkstation {
         cx.notify();
     }
 
-    fn on_enable_mcp_client(&mut self, kind: McpClientKind, cx: &mut Context<Self>) {
+    pub(super) fn on_pick_workspace_folder(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Select project folder for agent".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(dir) = paths.into_iter().next()
+            {
+                let _ = this.update(cx, |view, cx| {
+                    view.selected_workspace = Some(dir);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn on_start_agent_session(&mut self, cx: &mut Context<Self>) {
+        let runtime = self.selected_runtime;
+        let next_num = self.store.in_app_sessions.len() + 1;
+        let label = format!("session-{next_num}");
+        let spec = AgentSessionSpec {
+            runtime,
+            label: label.clone(),
+            workspace_dir: self.selected_workspace.clone(),
+            podra_bin: resolve_podra_cli_binary(),
+            custom_socket: self.custom_socket.clone(),
+        };
+        let agent_runtime = Arc::clone(&self.agent_runtime);
+        let rt = self.rt.clone();
+
+        cx.spawn(async move |this, cx| {
+            let spec_for_label = spec.clone();
+            let res = rt
+                .spawn(async move { agent_runtime.start_session(spec).await })
+                .await;
+            match res {
+                Ok(Ok(handle)) => {
+                    let sid = handle.session_id.clone();
+                    let runtime_kind = handle.runtime;
+                    let label = handle.label;
+                    let ws_label = spec_for_label.display_workspace(&handle.workspace_dir);
+                    let mut events = handle.events;
+                    let updated = this.update(cx, |view, cx| {
+                        view.store.register_in_app_session(
+                            sid.clone(),
+                            runtime_kind,
+                            label,
+                            ws_label,
+                        );
+                        view.add_agent_open = false;
+                        view.store.status_banner = None;
+                        cx.notify();
+                    });
+                    if updated.is_err() {
+                        return;
+                    }
+
+                    // Pump AgentSessionEvent stream into AppStore off the GPUI thread.
+                    loop {
+                        let next = rt
+                            .spawn(async move {
+                                let ev = events.recv().await;
+                                (events, ev)
+                            })
+                            .await;
+                        let Ok((returned, Some(ev))) = next else {
+                            break;
+                        };
+                        events = returned;
+                        let sid_for_ev = sid.clone();
+                        let ok = this.update(cx, |view, cx| {
+                            view.store.apply_agent_event(&sid_for_ev, ev);
+                            let busy = view
+                                .store
+                                .in_app_sessions
+                                .iter()
+                                .find(|s| Some(&s.id) == view.store.active_session.as_ref())
+                                .is_some_and(|s| s.is_streaming);
+                            view.prompt_input.update(cx, |input, cx| {
+                                input.set_disabled(busy, cx);
+                            });
+                            cx.notify();
+                        });
+                        if ok.is_err() {
+                            break;
+                        }
+                    }
+                }
+                Ok(Err(err)) => {
+                    let _ = this.update(cx, |view, cx| {
+                        view.store.status_banner = Some(err.to_string());
+                        cx.notify();
+                    });
+                }
+                Err(_) => {}
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn on_send_agent_prompt(&mut self, prompt: String, cx: &mut Context<Self>) {
+        let Some(sid) = self.store.active_session.clone() else {
+            return;
+        };
+        self.store.push_user_prompt(&sid, prompt.clone());
+        self.prompt_input
+            .update(cx, |input, cx| input.set_disabled(true, cx));
+        cx.notify();
+
+        let agent_runtime = Arc::clone(&self.agent_runtime);
+        let rt = self.rt.clone();
+        cx.spawn(async move |this, cx| {
+            let sid_for_err = sid.clone();
+            let res = rt
+                .spawn(async move { agent_runtime.send_prompt(&sid, prompt).await })
+                .await;
+            if let Ok(Err(err)) = res {
+                let _ = this.update(cx, |view, cx| {
+                    view.store.apply_agent_event(
+                        &sid_for_err,
+                        crate::agent::AgentSessionEvent::Error {
+                            message: err.to_string(),
+                        },
+                    );
+                    view.prompt_input
+                        .update(cx, |input, cx| input.set_disabled(false, cx));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn on_stop_agent_session(&mut self, sid: AgentSessionId, cx: &mut Context<Self>) {
+        self.store.remove_in_app_session(&sid);
+        self.prompt_input
+            .update(cx, |input, cx| input.set_disabled(false, cx));
+        cx.notify();
+
+        let agent_runtime = Arc::clone(&self.agent_runtime);
+        self.rt.spawn(async move {
+            let _ = agent_runtime.stop_session(&sid).await;
+        });
+    }
+
+    pub(super) fn on_enable_mcp_client(&mut self, kind: McpClientKind, cx: &mut Context<Self>) {
         let Some(home_dir) = dirs::home_dir() else {
             self.store.status_banner = Some(
                 "Cannot enable MCP: unable to determine user home directory (`HOME` unset)"
@@ -316,21 +509,21 @@ impl PodraWorkstation {
         .detach();
     }
 
-    fn on_take_over(&mut self, device_id: DeviceId, cx: &mut Context<Self>) {
+    pub(super) fn on_take_over(&mut self, device_id: DeviceId, cx: &mut Context<Self>) {
         self.run_fleet_action(cx, None, move |fleet| async move {
             fleet.pause_for_human(&device_id).await?;
             Ok(())
         });
     }
 
-    fn on_hand_back(&mut self, device_id: DeviceId, cx: &mut Context<Self>) {
+    pub(super) fn on_hand_back(&mut self, device_id: DeviceId, cx: &mut Context<Self>) {
         self.run_fleet_action(cx, None, move |fleet| async move {
             fleet.resume_agent(&device_id).await?;
             Ok(())
         });
     }
 
-    fn on_save_snapshot(&mut self, device_id: DeviceId, cx: &mut Context<Self>) {
+    pub(super) fn on_save_snapshot(&mut self, device_id: DeviceId, cx: &mut Context<Self>) {
         let snap_name = format!("human_checkpoint_{}", self.store.last_event_seq + 1);
         let banner = Some(format!("Saved snapshot `{snap_name}`"));
         self.run_fleet_action(cx, banner, move |fleet| async move {
@@ -832,422 +1025,6 @@ impl PodraWorkstation {
                         }),
                 )
             })
-    }
-
-    fn render_add_agent_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let client_rows: Vec<AnyElement> = self
-            .mcp_clients
-            .iter()
-            .map(|client| {
-                let kind = client.kind;
-                let badge = if client.enabled {
-                    "Enabled ✓"
-                } else {
-                    "Enable MCP"
-                };
-                div()
-                    .w_full()
-                    .py_2()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(color(TEXT_PRIMARY))
-                                    .child(kind.display_name()),
-                            )
-                            .when(client.detected, |row| {
-                                row.child(
-                                    div()
-                                        .text_size(px(10.0))
-                                        .text_color(color(TEXT_SUBTLE))
-                                        .child("installed"),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .px_2()
-                            .py(px(3.0))
-                            .rounded(px(5.0))
-                            .bg(if client.enabled {
-                                color(BG_PILL)
-                            } else {
-                                color(BTN_PRIMARY_BG)
-                            })
-                            .text_size(px(11.0))
-                            .text_color(if client.enabled {
-                                color(EMERALD_DOT)
-                            } else {
-                                color(BTN_PRIMARY_FG)
-                            })
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |view, _, _, cx| {
-                                    view.on_enable_mcp_client(kind, cx);
-                                }),
-                            )
-                            .child(badge),
-                    )
-                    .into_any_element()
-            })
-            .collect();
-
-        div()
-            .px_5()
-            .py_4()
-            .bg(color(BG_SCREEN_RECESS))
-            .border_b_1()
-            .border_color(color(BORDER_HAIRLINE))
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                div()
-                    .text_size(px(12.0))
-                    .text_color(color(TEXT_PRIMARY))
-                    .child("Connect your coding agent via Podra MCP"),
-            )
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(color(TEXT_SUBTLE))
-                    .child("One click registers `podra mcp` — agents appear here live when they claim a device."),
-            )
-            .children(client_rows)
-    }
-
-    fn render_agent_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let rows: Vec<AnyElement> = self
-            .store
-            .agents
-            .iter()
-            .map(|row| self.render_agent_row(row, cx).into_any_element())
-            .collect();
-
-        div()
-            .w(px(420.0))
-            .h_full()
-            .bg(color(BG_CHROME))
-            .border_l_1()
-            .border_color(color(BORDER_HAIRLINE))
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .px_5()
-                    .py_3()
-                    .border_b_1()
-                    .border_color(color(BORDER_HAIRLINE))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(color(TEXT_SUBTLE))
-                                    .child("AGENTS"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(color(TEXT_SUBTLE))
-                                    .child(format!("· {}", self.store.agents.len())),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .px_2()
-                            .py(px(3.0))
-                            .rounded(px(5.0))
-                            .bg(color(BG_PILL))
-                            .hover(|s| s.bg(color(BG_HOVER)))
-                            .border_1()
-                            .border_color(color(BORDER_HAIRLINE))
-                            .text_size(px(11.0))
-                            .text_color(color(TEXT_PRIMARY))
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|view, _, _, cx| view.on_toggle_add_agent(cx)),
-                            )
-                            .child(if self.add_agent_open {
-                                "Done"
-                            } else {
-                                "+ Add Agent"
-                            }),
-                    ),
-            )
-            .when(self.add_agent_open, |this| {
-                this.child(self.render_add_agent_panel(cx))
-            })
-            .when_some(self.store.status_banner.clone(), |this, msg| {
-                this.child(
-                    div()
-                        .px_5()
-                        .py_2()
-                        .bg(color(BG_PILL))
-                        .border_b_1()
-                        .border_color(color(BORDER_HAIRLINE))
-                        .text_size(px(12.0))
-                        .text_color(color(TEXT_MUTED))
-                        .child(msg),
-                )
-            })
-            .child(
-                div()
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .when(rows.is_empty() && !self.add_agent_open, |this| {
-                        this.p_6().child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .items_start()
-                                .gap_3()
-                                .child(
-                                    div()
-                                        .text_size(px(13.0))
-                                        .text_color(color(TEXT_PRIMARY))
-                                        .child("No agents connected"),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(12.0))
-                                        .text_color(color(TEXT_SUBTLE))
-                                        .child(
-                                            "Enable Podra MCP for Claude Code, Cursor, OpenCode, Gemini CLI, or Codex to see live sessions here.",
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .px_3()
-                                        .py_1()
-                                        .rounded(px(6.0))
-                                        .bg(color(BTN_PRIMARY_BG))
-                                        .text_color(color(BTN_PRIMARY_FG))
-                                        .text_size(px(12.0))
-                                        .cursor_pointer()
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|view, _, _, cx| {
-                                                view.on_toggle_add_agent(cx);
-                                            }),
-                                        )
-                                        .child("+ Add Agent"),
-                                ),
-                        )
-                    })
-                    .children(rows),
-            )
-    }
-
-    fn render_agent_row(&self, row: &AgentRow, cx: &mut Context<Self>) -> impl IntoElement {
-        let (dot_color, is_paused, parked_banner) = match &row.status {
-            AgentStatus::Active => (color(EMERALD_DOT), false, None),
-            AgentStatus::Idle => (color(TEXT_SUBTLE), false, None),
-            AgentStatus::Paused {
-                parked_calls,
-                last_parked_action,
-            } => {
-                let text = match (parked_calls, last_parked_action) {
-                    (0, _) => "Paused · Human control active".to_owned(),
-                    (n, Some(op)) => format!("Paused · {n} MCP call parked ({op})"),
-                    (n, None) => format!("Paused · {n} MCP call parked"),
-                };
-                (color(AMBER_DOT), true, Some(text))
-            }
-        };
-
-        let worktree_label = row
-            .agent
-            .worktree
-            .as_deref()
-            .unwrap_or("default")
-            .to_owned();
-        let bound_pill = row
-            .bound_device_name
-            .as_deref()
-            .map_or_else(|| "Auto-acquire ▾".to_owned(), |n| format!("{n} ▾"));
-
-        let action_lines: Vec<AnyElement> = row
-            .recent_actions
-            .iter()
-            .map(|entry| {
-                let line_color = match entry.state {
-                    ActionEntryState::Parked => color(AMBER_TEXT),
-                    ActionEntryState::Running => color(TEXT_PRIMARY),
-                    ActionEntryState::Succeeded => color(TEXT_MUTED),
-                    ActionEntryState::Failed(_) => color(ERROR_TEXT),
-                };
-                div()
-                    .text_size(px(12.0))
-                    .text_color(line_color)
-                    .child(format!("▸ {}", entry.action))
-                    .into_any_element()
-            })
-            .collect();
-
-        let device_for_takeover = row.bound_device.clone();
-        let device_for_snapshot = row.bound_device.clone();
-        let device_for_handback = row.bound_device.clone();
-
-        div()
-            .w_full()
-            .px_5()
-            .py_4()
-            .border_b_1()
-            .border_color(color(BORDER_HAIRLINE))
-            .flex()
-            .flex_col()
-            .gap_3()
-            // Top row: status dot + agent name + worktree + inline device selector pill.
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(dot_color))
-                            .child(
-                                div()
-                                    .text_size(px(13.0))
-                                    .text_color(color(TEXT_PRIMARY))
-                                    .child(row.agent.name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(color(TEXT_SUBTLE))
-                                    .child(worktree_label),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .px_2()
-                            .py(px(3.0))
-                            .rounded(px(6.0))
-                            .bg(color(BG_PILL))
-                            .border_1()
-                            .border_color(color(BORDER_HAIRLINE))
-                            .text_size(px(12.0))
-                            .text_color(color(TEXT_MUTED))
-                            .child(bound_pill),
-                    ),
-            )
-            // Optional amber paused banner when in Human Takeover.
-            .when_some(parked_banner, |this, banner| {
-                this.child(
-                    div()
-                        .px_2()
-                        .py_1()
-                        .rounded(px(4.0))
-                        .bg(color(AMBER_TINT))
-                        .border_1()
-                        .border_color(color(AMBER_RING))
-                        .text_size(px(12.0))
-                        .text_color(color(AMBER_TEXT))
-                        .child(banner),
-                )
-            })
-            // Compact monospace MCP action stream.
-            .when(!action_lines.is_empty(), |this| {
-                this.child(div().flex().flex_col().gap_1().children(action_lines))
-            })
-            // Action controls: Take Over (active) vs Save Snapshot + Hand Back (paused).
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .when(!is_paused, |this| {
-                        this.when_some(device_for_takeover, |inner, dev_id| {
-                            inner.child(
-                                div()
-                                    .px_3()
-                                    .py_1()
-                                    .rounded(px(6.0))
-                                    .bg(color(BG_PILL))
-                                    .hover(|s| s.bg(color(BG_HOVER)))
-                                    .border_1()
-                                    .border_color(color(BORDER_HAIRLINE))
-                                    .text_size(px(12.0))
-                                    .text_color(color(TEXT_PRIMARY))
-                                    .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |view, _, _, cx| {
-                                            view.on_take_over(dev_id.clone(), cx);
-                                        }),
-                                    )
-                                    .child("Take Over"),
-                            )
-                        })
-                    })
-                    .when(is_paused, |this| {
-                        this.when_some(device_for_snapshot, |inner, dev_id| {
-                            inner.child(
-                                div()
-                                    .px_3()
-                                    .py_1()
-                                    .rounded(px(6.0))
-                                    .bg(color(BG_PILL))
-                                    .hover(|s| s.bg(color(BG_HOVER)))
-                                    .border_1()
-                                    .border_color(color(BORDER_HAIRLINE))
-                                    .text_size(px(12.0))
-                                    .text_color(color(TEXT_PRIMARY))
-                                    .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |view, _, _, cx| {
-                                            view.on_save_snapshot(dev_id.clone(), cx);
-                                        }),
-                                    )
-                                    .child("Save Snapshot"),
-                            )
-                        })
-                        .when_some(
-                            device_for_handback,
-                            |inner, dev_id| {
-                                inner.child(
-                                    div()
-                                        .px_3()
-                                        .py_1()
-                                        .rounded(px(6.0))
-                                        .bg(color(BTN_PRIMARY_BG))
-                                        .text_size(px(12.0))
-                                        .text_color(color(BTN_PRIMARY_FG))
-                                        .cursor_pointer()
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |view, _, _, cx| {
-                                                view.on_hand_back(dev_id.clone(), cx);
-                                            }),
-                                        )
-                                        .child("Hand Back"),
-                                )
-                            },
-                        )
-                    }),
-            )
     }
 }
 
