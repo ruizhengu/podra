@@ -1,6 +1,9 @@
+use std::ops::Range;
+
 use gpui::{
-    Context, EventEmitter, FocusHandle, Focusable, IntoElement, KeyDownEvent, MouseButton, Render,
-    SharedString, Window, div, prelude::*, px,
+    Bounds, Context, ElementInputHandler, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
+    IntoElement, KeyDownEvent, MouseButton, Pixels, Point, Render, SharedString, UTF16Selection,
+    Window, canvas, div, prelude::*, px,
 };
 
 use crate::ui::theme::{
@@ -14,10 +17,13 @@ pub struct PromptSubmitted {
     pub text: String,
 }
 
-/// Minimal Obsidian Dark GPUI text input for sending prompts to an active in-app agent session.
+/// Obsidian Dark GPUI text input with native [`EntityInputHandler`] support for macOS IME
+/// composition (CJK, dead-key accents, and standard text input).
 pub struct PromptInput {
     focus_handle: FocusHandle,
     content: String,
+    /// Active IME marked (composing) UTF-8 byte range inside `content`.
+    marked_range: Option<Range<usize>>,
     placeholder: SharedString,
     disabled: bool,
 }
@@ -35,6 +41,7 @@ impl PromptInput {
         Self {
             focus_handle: cx.focus_handle(),
             content: String::new(),
+            marked_range: None,
             placeholder: placeholder.into(),
             disabled: false,
         }
@@ -43,12 +50,15 @@ impl PromptInput {
     pub fn set_disabled(&mut self, disabled: bool, cx: &mut Context<Self>) {
         if self.disabled != disabled {
             self.disabled = disabled;
+            if disabled {
+                self.marked_range = None;
+            }
             cx.notify();
         }
     }
 
     pub fn submit(&mut self, cx: &mut Context<Self>) {
-        if self.disabled {
+        if self.disabled || self.marked_range.is_some() {
             return;
         }
         let trimmed = self.content.trim().to_owned();
@@ -56,12 +66,62 @@ impl PromptInput {
             return;
         }
         self.content.clear();
+        self.marked_range = None;
         cx.emit(PromptSubmitted { text: trimmed });
         cx.notify();
     }
 
+    fn offset_from_utf16(&self, offset: usize) -> usize {
+        let mut utf8_offset = 0;
+        let mut utf16_count = 0;
+        for ch in self.content.chars() {
+            if utf16_count >= offset {
+                break;
+            }
+            utf16_count += ch.len_utf16();
+            utf8_offset += ch.len_utf8();
+        }
+        utf8_offset
+    }
+
+    fn offset_to_utf16(&self, offset: usize) -> usize {
+        let clamped = offset.min(self.content.len());
+        let mut utf16_offset = 0;
+        let mut utf8_count = 0;
+        for ch in self.content.chars() {
+            if utf8_count >= clamped {
+                break;
+            }
+            utf8_count += ch.len_utf8();
+            utf16_offset += ch.len_utf16();
+        }
+        utf16_offset
+    }
+
+    fn range_from_utf16(&self, range_utf16: &Range<usize>) -> Range<usize> {
+        let start = self.offset_from_utf16(range_utf16.start);
+        let end = self.offset_from_utf16(range_utf16.end);
+        start.min(end)..end.max(start)
+    }
+
+    fn range_to_utf16(&self, range: &Range<usize>) -> Range<usize> {
+        self.offset_to_utf16(range.start)..self.offset_to_utf16(range.end)
+    }
+
+    fn target_utf8_range(&self, range_utf16: Option<Range<usize>>) -> Range<usize> {
+        range_utf16
+            .as_ref()
+            .map(|r| self.range_from_utf16(r))
+            .or_else(|| self.marked_range.clone())
+            .unwrap_or(self.content.len()..self.content.len())
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         if self.disabled {
+            return;
+        }
+        // Let active IME composition handle Enter / Backspace / navigation until committed.
+        if self.marked_range.is_some() {
             return;
         }
         let ks = &event.keystroke;
@@ -76,6 +136,7 @@ impl PromptInput {
         }
         if ks.modifiers.platform && ks.key.eq_ignore_ascii_case("backspace") {
             self.content.clear();
+            self.marked_range = None;
             cx.notify();
             return;
         }
@@ -93,21 +154,111 @@ impl PromptInput {
                 self.content.pop();
                 cx.notify();
             }
-            "space" => {
-                self.content.push(' ');
-                cx.notify();
-            }
-            _ => {
-                if !ks.modifiers.control
-                    && !ks.modifiers.platform
-                    && let Some(ch) = &ks.key_char
-                    && !ch.chars().any(char::is_control)
-                {
-                    self.content.push_str(ch);
-                    cx.notify();
-                }
-            }
+            _ => {}
         }
+    }
+}
+
+impl EntityInputHandler for PromptInput {
+    fn text_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let range = self.range_from_utf16(&range_utf16);
+        adjusted_range.replace(self.range_to_utf16(&range));
+        Some(self.content[range].to_owned())
+    }
+
+    fn selected_text_range(
+        &mut self,
+        ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        if self.disabled && !ignore_disabled_input {
+            return None;
+        }
+        let end = self.offset_to_utf16(self.content.len());
+        Some(UTF16Selection {
+            range: end..end,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        self.marked_range
+            .as_ref()
+            .map(|range| self.range_to_utf16(range))
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.marked_range.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.disabled {
+            return;
+        }
+        let range = self.target_utf8_range(range_utf16);
+        self.content.replace_range(range, new_text);
+        self.marked_range = None;
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        _new_selected_range_utf16: Option<Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.disabled {
+            return;
+        }
+        let range = self.target_utf8_range(range_utf16);
+        let start = range.start;
+        self.content.replace_range(range, new_text);
+        self.marked_range = if new_text.is_empty() {
+            None
+        } else {
+            Some(start..start + new_text.len())
+        };
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        Some(element_bounds)
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        Some(self.offset_to_utf16(self.content.len()))
     }
 }
 
@@ -124,6 +275,8 @@ impl Render for PromptInput {
                 if is_focused { "▎" } else { "" }
             ))
         };
+        let focus_for_ime = self.focus_handle.clone();
+        let entity_for_ime = cx.entity();
 
         div()
             .w_full()
@@ -132,6 +285,7 @@ impl Render for PromptInput {
             .gap_2()
             .child(
                 div()
+                    .relative()
                     .flex_1()
                     .min_h(px(34.0))
                     .px_3()
@@ -158,7 +312,21 @@ impl Render for PromptInput {
                     } else {
                         color(TEXT_PRIMARY)
                     })
-                    .child(display_text),
+                    .child(display_text)
+                    .child(
+                        canvas(
+                            |_bounds, _window, _cx| {},
+                            move |bounds, (), window, cx| {
+                                window.handle_input(
+                                    &focus_for_ime,
+                                    ElementInputHandler::new(bounds, entity_for_ime),
+                                    cx,
+                                );
+                            },
+                        )
+                        .absolute()
+                        .size_full(),
+                    ),
             )
             .child(
                 div()

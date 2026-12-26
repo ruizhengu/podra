@@ -7,6 +7,7 @@ use podra_core::{
     AcquireRequest, AgentIdentity, DeviceOp, DeviceState, FleetControl, LeaseId, PodraError, Target,
 };
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 
 use crate::agent::{
     AgentRuntime, AgentRuntimeKind, AgentSessionEvent, AgentSessionHandle, AgentSessionId,
@@ -15,9 +16,11 @@ use crate::agent::{
 
 struct FakeSessionEntry {
     runtime: AgentRuntimeKind,
-    label: String,
+    correlation_key: String,
     lease_id: Option<LeaseId>,
     tx: mpsc::UnboundedSender<AgentSessionEvent>,
+    next_turn_id: u64,
+    active_turn: Option<(u64, JoinHandle<()>)>,
 }
 
 /// Deterministic in-memory [`AgentRuntime`] adapter for integration tests and `--demo` previews.
@@ -64,6 +67,7 @@ impl AgentRuntime for FakeAgentRuntime {
         spec: AgentSessionSpec,
     ) -> Result<AgentSessionHandle, PodraError> {
         let session_id = AgentSessionId::generate();
+        let correlation_key = session_id.as_str().to_owned();
         let workspace_dir = spec
             .workspace_dir
             .unwrap_or_else(|| PathBuf::from(format!("/tmp/podra-demo/{session_id}")));
@@ -76,14 +80,17 @@ impl AgentRuntime for FakeAgentRuntime {
             session_id.clone(),
             FakeSessionEntry {
                 runtime: spec.runtime,
-                label: spec.label.clone(),
+                correlation_key: correlation_key.clone(),
                 lease_id: None,
                 tx,
+                next_turn_id: 1,
+                active_turn: None,
             },
         );
 
         Ok(AgentSessionHandle {
             session_id,
+            correlation_key,
             runtime: spec.runtime,
             label: spec.label,
             workspace_dir,
@@ -96,26 +103,31 @@ impl AgentRuntime for FakeAgentRuntime {
         session_id: &AgentSessionId,
         prompt: String,
     ) -> Result<(), PodraError> {
-        let (runtime, label, existing_lease, tx) = {
-            let guard = lock_unpoisoned(&self.sessions);
-            let entry = guard.get(session_id).ok_or_else(|| PodraError::Transport {
-                message: format!("unknown fake agent session `{session_id}`"),
-            })?;
-            (
-                entry.runtime,
-                entry.label.clone(),
-                entry.lease_id.clone(),
-                entry.tx.clone(),
-            )
-        };
-
-        lock_unpoisoned(&self.recorded_prompts).push((session_id.clone(), prompt.clone()));
-
         let fleet = self.fleet.clone();
         let sessions = Arc::clone(&self.sessions);
         let sid = session_id.clone();
 
-        tokio::spawn(async move {
+        let mut guard = lock_unpoisoned(&self.sessions);
+        let entry = guard
+            .get_mut(session_id)
+            .ok_or_else(|| PodraError::Transport {
+                message: format!("unknown fake agent session `{session_id}`"),
+            })?;
+        if entry.active_turn.is_some() {
+            return Err(PodraError::Protocol {
+                message: "agent is already processing a prompt; wait for it to finish".to_owned(),
+            });
+        }
+        let turn_id = entry.next_turn_id;
+        entry.next_turn_id = entry.next_turn_id.wrapping_add(1);
+        let runtime = entry.runtime;
+        let correlation_key = entry.correlation_key.clone();
+        let existing_lease = entry.lease_id.clone();
+        let tx = entry.tx.clone();
+
+        lock_unpoisoned(&self.recorded_prompts).push((session_id.clone(), prompt.clone()));
+
+        let join_handle = tokio::spawn(async move {
             let _ = tx.send(AgentSessionEvent::AssistantDelta {
                 text: format!("[{}] Working on: \"{prompt}\"", runtime.display_name()),
             });
@@ -128,8 +140,8 @@ impl AgentRuntime for FakeAgentRuntime {
                             name: "device_acquire".to_owned(),
                             status: ToolActivityStatus::Running,
                         });
-                        let agent =
-                            AgentIdentity::new(runtime.display_name()).with_worktree(label.clone());
+                        let agent = AgentIdentity::new(runtime.display_name())
+                            .with_worktree(correlation_key.clone());
                         // Prefer claiming an existing Idle device on the wall; otherwise spawn ephemeral.
                         let idle_id = fleet.list_devices().await.ok().and_then(|devs| {
                             devs.into_iter()
@@ -142,8 +154,24 @@ impl AgentRuntime for FakeAgentRuntime {
                         };
                         match lease_res {
                             Ok(lease) => {
-                                if let Some(entry) = lock_unpoisoned(&sessions).get_mut(&sid) {
-                                    entry.lease_id = Some(lease.id.clone());
+                                let still_active = {
+                                    let mut map = lock_unpoisoned(&sessions);
+                                    if let Some(entry) = map.get_mut(&sid) {
+                                        entry.lease_id = Some(lease.id.clone());
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                };
+                                if !still_active {
+                                    // Session was stopped while acquire/bind was in flight; release
+                                    // the newly acquired lease immediately instead of leaking it.
+                                    if let Err(PodraError::PausedByHuman { .. }) =
+                                        fleet.release(&lease.id).await
+                                    {
+                                        let _ = fleet.force_release(&lease.id).await;
+                                    }
+                                    return;
                                 }
                                 let _ = tx.send(AgentSessionEvent::ToolActivity {
                                     name: "device_acquire".to_owned(),
@@ -171,7 +199,7 @@ impl AgentRuntime for FakeAgentRuntime {
                         status: ToolActivityStatus::Running,
                     });
                     match fleet
-                        .exec(Target::Lease(lease_id), DeviceOp::Screenshot)
+                        .exec(Target::Lease(lease_id.clone()), DeviceOp::Screenshot)
                         .await
                     {
                         Ok(_) => {
@@ -180,10 +208,19 @@ impl AgentRuntime for FakeAgentRuntime {
                                 status: ToolActivityStatus::Succeeded,
                             });
                             let _ = tx.send(AgentSessionEvent::AssistantDelta {
-                                text: "Captured screenshot and inspected device state.".to_owned(),
+                                text: "\nCaptured screenshot and inspected device state."
+                                    .to_owned(),
                             });
                         }
                         Err(err) => {
+                            // Clear an expired/invalid lease so the next prompt can re-acquire,
+                            // while preserving the lease during temporary HumanTakeover.
+                            if matches!(err, PodraError::InvalidLease { .. })
+                                && let Some(entry) = lock_unpoisoned(&sessions).get_mut(&sid)
+                                && entry.lease_id.as_ref() == Some(&lease_id)
+                            {
+                                entry.lease_id = None;
+                            }
                             let _ = tx.send(AgentSessionEvent::ToolActivity {
                                 name: "screenshot".to_owned(),
                                 status: ToolActivityStatus::Failed,
@@ -201,17 +238,38 @@ impl AgentRuntime for FakeAgentRuntime {
                 });
             }
 
+            // Clear active turn BEFORE notifying the UI with TurnFinished.
+            if let Some(entry) = lock_unpoisoned(&sessions).get_mut(&sid)
+                && entry
+                    .active_turn
+                    .as_ref()
+                    .is_some_and(|(active_id, _)| *active_id == turn_id)
+            {
+                entry.active_turn = None;
+            }
             let _ = tx.send(AgentSessionEvent::TurnFinished);
         });
 
+        entry.active_turn = Some((turn_id, join_handle));
         Ok(())
     }
 
     async fn stop_session(&self, session_id: &AgentSessionId) -> Result<(), PodraError> {
         let removed = lock_unpoisoned(&self.sessions).remove(session_id);
-        if let Some(entry) = removed {
+        if let Some(mut entry) = removed {
+            // Await (rather than abort) any in-flight turn so an in-progress acquire/bind
+            // cleanly observes `!still_active` and releases its lease instead of leaking it.
+            if let Some((_, handle)) = entry.active_turn.take() {
+                let _ = handle.await;
+            }
             if let (Some(fleet), Some(lease_id)) = (&self.fleet, entry.lease_id) {
-                let _ = fleet.release(&lease_id).await;
+                match fleet.release(&lease_id).await {
+                    Ok(()) | Err(PodraError::InvalidLease { .. }) => {}
+                    Err(PodraError::PausedByHuman { .. }) => {
+                        fleet.force_release(&lease_id).await?;
+                    }
+                    Err(err) => return Err(err),
+                }
             }
             let _ = entry.tx.send(AgentSessionEvent::Exited {
                 status_code: Some(0),

@@ -10,7 +10,7 @@ use podra_core::PodraError;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-pub use cli_adapter::{CliAgentRuntime, parse_ndjson_event};
+pub use cli_adapter::{CliAgentRuntime, parse_ndjson_event, parse_ndjson_event_with_state};
 pub use fake::FakeAgentRuntime;
 
 pub(super) fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -82,16 +82,6 @@ impl AgentRuntimeKind {
             Self::OpenCode => "opencode",
         }
     }
-
-    #[must_use]
-    pub const fn mcp_client_kind(self) -> crate::mcp_config::McpClientKind {
-        match self {
-            Self::GeminiCli => crate::mcp_config::McpClientKind::GeminiCli,
-            Self::ClaudeCode => crate::mcp_config::McpClientKind::ClaudeCode,
-            Self::Codex => crate::mcp_config::McpClientKind::Codex,
-            Self::OpenCode => crate::mcp_config::McpClientKind::OpenCode,
-        }
-    }
 }
 
 /// Host availability of one coding-agent CLI binary.
@@ -113,37 +103,69 @@ pub fn detect_installed_runtimes() -> Vec<AgentRuntimeAvailability> {
         .collect()
 }
 
-pub(super) fn resolve_cli_binary(name: &str) -> Option<PathBuf> {
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join(name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
+/// Returns `true` if `path` exists as a regular file and is executable by the current user.
+#[must_use]
+pub fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
     }
-    let mut fallback_dirs = vec![
-        PathBuf::from("/opt/homebrew/bin"),
-        PathBuf::from("/usr/local/bin"),
-    ];
-    if let Some(home) = dirs::home_dir() {
-        fallback_dirs.push(home.join(".local").join("bin"));
-        fallback_dirs.push(home.join(".npm-global").join("bin"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
     }
-    for dir in fallback_dirs {
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Resolves an executable named `name` across an ordered list of search directories.
+#[must_use]
+pub fn resolve_binary_in_dirs(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
+    for dir in dirs {
         let candidate = dir.join(name);
-        if candidate.is_file() {
+        if is_executable_file(&candidate) {
             return Some(candidate);
         }
     }
     None
 }
 
+pub(super) fn resolve_cli_binary(name: &str) -> Option<PathBuf> {
+    let mut dirs_to_search = Vec::new();
+    if let Some(path_var) = std::env::var_os("PATH") {
+        dirs_to_search.extend(std::env::split_paths(&path_var));
+    }
+    dirs_to_search.push(PathBuf::from("/opt/homebrew/bin"));
+    dirs_to_search.push(PathBuf::from("/usr/local/bin"));
+    if let Some(home) = dirs::home_dir() {
+        dirs_to_search.push(home.join(".local").join("bin"));
+        dirs_to_search.push(home.join(".npm-global").join("bin"));
+        // Also probe nvm-managed Node bins (newest version first).
+        let nvm_root = home.join(".nvm").join("versions").join("node");
+        if let Ok(entries) = std::fs::read_dir(nvm_root) {
+            let mut node_bins: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path().join("bin"))
+                .filter(|p| p.is_dir())
+                .collect();
+            node_bins.sort();
+            node_bins.reverse();
+            dirs_to_search.extend(node_bins);
+        }
+    }
+    resolve_binary_in_dirs(name, &dirs_to_search)
+}
+
 /// Configuration for launching a new in-app agent session.
 #[derive(Debug, Clone)]
 pub struct AgentSessionSpec {
     pub runtime: AgentRuntimeKind,
-    /// Human-readable label shown in the `AGENTS` rail and passed to `podra mcp --worktree`.
+    /// Short human-readable label shown in the `AGENTS` rail.
     pub label: String,
     /// Optional local repository directory; when `None`, Podra creates a clean scratch workspace.
     pub workspace_dir: Option<PathBuf>,
@@ -200,6 +222,9 @@ pub enum AgentSessionEvent {
 /// Handle returned when a new in-app agent session starts.
 pub struct AgentSessionHandle {
     pub session_id: AgentSessionId,
+    /// Unique, immutable correlation key passed to `podra mcp --worktree <key>` so `AppStore`
+    /// binds each card to its own `Fleet` lease without colliding on reusable display labels.
+    pub correlation_key: String,
     pub runtime: AgentRuntimeKind,
     pub label: String,
     pub workspace_dir: PathBuf,

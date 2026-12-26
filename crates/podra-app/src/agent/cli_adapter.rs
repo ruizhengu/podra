@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 
@@ -10,13 +10,18 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
-use tokio::task::AbortHandle;
+use tokio::task::JoinHandle;
 
 use crate::agent::{
     AgentRuntime, AgentRuntimeKind, AgentSessionEvent, AgentSessionHandle, AgentSessionId,
     AgentSessionSpec, ToolActivityStatus, lock_unpoisoned, resolve_cli_binary,
 };
-use crate::mcp_config::enable_podra_mcp;
+
+struct SessionMcpWiring {
+    temp_file: Option<PathBuf>,
+    extra_args: Vec<String>,
+    extra_env: Vec<(String, String)>,
+}
 
 struct ActiveCliSession {
     runtime: AgentRuntimeKind,
@@ -24,22 +29,30 @@ struct ActiveCliSession {
     workspace_dir: PathBuf,
     scratch_workspace: bool,
     provider_session_id: Option<String>,
-    temp_mcp_config: Option<PathBuf>,
+    mcp_wiring: SessionMcpWiring,
     tx: mpsc::UnboundedSender<AgentSessionEvent>,
-    active_turn: Option<AbortHandle>,
+    next_turn_id: u64,
+    active_turn: Option<(u64, JoinHandle<()>)>,
 }
 
-impl Drop for ActiveCliSession {
-    fn drop(&mut self) {
-        if let Some(handle) = self.active_turn.take() {
-            handle.abort();
-        }
-        if let Some(path) = self.temp_mcp_config.take() {
+impl ActiveCliSession {
+    fn cleanup_files(&mut self) {
+        if let Some(path) = self.mcp_wiring.temp_file.take() {
             let _ = fs::remove_file(path);
         }
         if self.scratch_workspace {
             let _ = fs::remove_dir_all(&self.workspace_dir);
+            self.scratch_workspace = false;
         }
+    }
+}
+
+impl Drop for ActiveCliSession {
+    fn drop(&mut self) {
+        if let Some((_, handle)) = self.active_turn.take() {
+            handle.abort();
+        }
+        self.cleanup_files();
     }
 }
 
@@ -48,12 +61,20 @@ impl Drop for ActiveCliSession {
 #[derive(Default)]
 pub struct CliAgentRuntime {
     sessions: Arc<Mutex<HashMap<AgentSessionId, ActiveCliSession>>>,
+    binary_overrides: HashMap<AgentRuntimeKind, PathBuf>,
 }
 
 impl CliAgentRuntime {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Overrides the executable path for `runtime` instead of searching `PATH`.
+    #[must_use]
+    pub fn with_binary_override(mut self, runtime: AgentRuntimeKind, binary: PathBuf) -> Self {
+        self.binary_overrides.insert(runtime, binary);
+        self
     }
 }
 
@@ -63,17 +84,21 @@ impl AgentRuntime for CliAgentRuntime {
         &self,
         spec: AgentSessionSpec,
     ) -> Result<AgentSessionHandle, PodraError> {
-        let binary = resolve_cli_binary(spec.runtime.binary_name()).ok_or_else(|| {
-            PodraError::Transport {
+        let binary = self
+            .binary_overrides
+            .get(&spec.runtime)
+            .cloned()
+            .or_else(|| resolve_cli_binary(spec.runtime.binary_name()))
+            .ok_or_else(|| PodraError::Transport {
                 message: format!(
                     "{} (`{}`) was not found on PATH — install it first or use External IDE mode",
                     spec.runtime.display_name(),
                     spec.runtime.binary_name()
                 ),
-            }
-        })?;
+            })?;
 
         let session_id = AgentSessionId::generate();
+        let correlation_key = session_id.as_str().to_owned();
         let (workspace_dir, scratch_workspace) = match &spec.workspace_dir {
             Some(dir) => (dir.clone(), false),
             None => {
@@ -92,7 +117,15 @@ impl AgentRuntime for CliAgentRuntime {
             }
         };
 
-        let temp_mcp_config = prepare_mcp_wiring(&spec, &workspace_dir, scratch_workspace)?;
+        let mcp_wiring = match prepare_mcp_wiring(&spec, &correlation_key) {
+            Ok(wiring) => wiring,
+            Err(err) => {
+                if scratch_workspace {
+                    let _ = fs::remove_dir_all(&workspace_dir);
+                }
+                return Err(err);
+            }
+        };
 
         let (tx, rx) = mpsc::unbounded_channel();
         let _ = tx.send(AgentSessionEvent::SessionReady {
@@ -107,14 +140,16 @@ impl AgentRuntime for CliAgentRuntime {
                 workspace_dir: workspace_dir.clone(),
                 scratch_workspace,
                 provider_session_id: None,
-                temp_mcp_config,
+                mcp_wiring,
                 tx,
+                next_turn_id: 1,
                 active_turn: None,
             },
         );
 
         Ok(AgentSessionHandle {
             session_id,
+            correlation_key,
             runtime: spec.runtime,
             label: spec.label,
             workspace_dir,
@@ -132,36 +167,38 @@ impl AgentRuntime for CliAgentRuntime {
             return Ok(());
         }
 
-        let (runtime, binary, workspace_dir, provider_sid, temp_mcp_config, tx) = {
-            let guard = lock_unpoisoned(&self.sessions);
-            let session = guard.get(session_id).ok_or_else(|| PodraError::Transport {
+        // Validate, reserve the turn slot, and install the JoinHandle atomically under one lock
+        // so a concurrent `stop_session` can never orphan a spawned turn task.
+        let mut guard = lock_unpoisoned(&self.sessions);
+        let session = guard
+            .get_mut(session_id)
+            .ok_or_else(|| PodraError::Transport {
                 message: format!("unknown agent session `{session_id}`"),
             })?;
-            if session
-                .active_turn
-                .as_ref()
-                .is_some_and(|h| !h.is_finished())
-            {
-                return Err(PodraError::Protocol {
-                    message: "agent is already processing a prompt; wait for it to finish"
-                        .to_owned(),
-                });
-            }
-            (
-                session.runtime,
-                session.binary.clone(),
-                session.workspace_dir.clone(),
-                session.provider_session_id.clone(),
-                session.temp_mcp_config.clone(),
-                session.tx.clone(),
-            )
-        };
+        if session.active_turn.is_some() {
+            return Err(PodraError::Protocol {
+                message: "agent is already processing a prompt; wait for it to finish".to_owned(),
+            });
+        }
+
+        let turn_id = session.next_turn_id;
+        session.next_turn_id = session.next_turn_id.wrapping_add(1);
+
+        let runtime = session.runtime;
+        let binary = session.binary.clone();
+        let workspace_dir = session.workspace_dir.clone();
+        let scratch_workspace = session.scratch_workspace;
+        let provider_sid = session.provider_session_id.clone();
+        let extra_args = session.mcp_wiring.extra_args.clone();
+        let extra_env = session.mcp_wiring.extra_env.clone();
+        let tx = session.tx.clone();
 
         let args = build_turn_args(
             runtime,
             &trimmed,
             provider_sid.as_deref(),
-            temp_mcp_config.as_deref(),
+            &extra_args,
+            scratch_workspace,
         );
         let sessions_ref = Arc::clone(&self.sessions);
         let sid_clone = session_id.clone();
@@ -169,6 +206,7 @@ impl AgentRuntime for CliAgentRuntime {
         let join_handle = tokio::spawn(async move {
             let mut cmd = Command::new(&binary);
             cmd.args(&args)
+                .envs(extra_env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
                 .current_dir(&workspace_dir)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
@@ -178,6 +216,7 @@ impl AgentRuntime for CliAgentRuntime {
             let mut child = match cmd.spawn() {
                 Ok(child) => child,
                 Err(err) => {
+                    clear_active_turn(&sessions_ref, &sid_clone, turn_id);
                     let _ = tx.send(AgentSessionEvent::Error {
                         message: format!("failed to spawn `{}`: {err}", binary.display()),
                     });
@@ -205,11 +244,11 @@ impl AgentRuntime for CliAgentRuntime {
                 collected
             });
 
-            let mut saw_turn_finished = false;
+            let mut tool_names: HashMap<String, String> = HashMap::new();
             if let Some(out_stream) = stdout {
                 let mut lines = BufReader::new(out_stream).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
-                    for event in parse_ndjson_event(runtime, &line) {
+                    for event in parse_ndjson_event_with_state(runtime, &line, &mut tool_names) {
                         if let AgentSessionEvent::SessionReady {
                             provider_session_id: Some(ref new_sid),
                         } = event
@@ -217,51 +256,86 @@ impl AgentRuntime for CliAgentRuntime {
                         {
                             entry.provider_session_id = Some(new_sid.clone());
                         }
+                        // Defer TurnFinished until child.wait() + stderr drain complete and the
+                        // runtime transitions back to accept-ready.
                         if matches!(event, AgentSessionEvent::TurnFinished) {
-                            saw_turn_finished = true;
+                            continue;
                         }
                         let _ = tx.send(event);
                     }
                 }
             }
 
-            let status = child.wait().await.ok();
+            let wait_result = child.wait().await;
             let stderr_text = stderr_task.await.unwrap_or_default();
-            if let Some(exit) = status
-                && !exit.success()
-                && !stderr_text.trim().is_empty()
-            {
-                let _ = tx.send(AgentSessionEvent::Error {
-                    message: stderr_text.trim().to_owned(),
-                });
+            match wait_result {
+                Ok(exit) if !exit.success() => {
+                    let message = if !stderr_text.trim().is_empty() {
+                        stderr_text.trim().to_owned()
+                    } else if let Some(code) = exit.code() {
+                        format!("{} exited with status code {code}", runtime.display_name())
+                    } else {
+                        format!("{} terminated abnormally ({exit})", runtime.display_name())
+                    };
+                    let _ = tx.send(AgentSessionEvent::Error { message });
+                }
+                Err(err) => {
+                    let _ = tx.send(AgentSessionEvent::Error {
+                        message: format!(
+                            "failed while waiting for {}: {err}",
+                            runtime.display_name()
+                        ),
+                    });
+                }
+                Ok(_) => {}
             }
-            if !saw_turn_finished {
-                let _ = tx.send(AgentSessionEvent::TurnFinished);
-            }
+
+            // Transition back to accept-ready BEFORE notifying the UI with TurnFinished.
+            clear_active_turn(&sessions_ref, &sid_clone, turn_id);
+            let _ = tx.send(AgentSessionEvent::TurnFinished);
         });
 
-        if let Some(session) = lock_unpoisoned(&self.sessions).get_mut(session_id) {
-            session.active_turn = Some(join_handle.abort_handle());
-        }
+        session.active_turn = Some((turn_id, join_handle));
         Ok(())
     }
 
     async fn stop_session(&self, session_id: &AgentSessionId) -> Result<(), PodraError> {
-        if let Some(session) = lock_unpoisoned(&self.sessions).remove(session_id) {
+        let removed = lock_unpoisoned(&self.sessions).remove(session_id);
+        if let Some(mut session) = removed {
+            // Cancel and await the active turn task BEFORE deleting temp files or the scratch
+            // workspace, ensuring the kill_on_drop child has exited first.
+            if let Some((_, handle)) = session.active_turn.take() {
+                handle.abort();
+                let _ = handle.await;
+            }
+            session.cleanup_files();
             let _ = session.tx.send(AgentSessionEvent::Exited {
                 status_code: Some(0),
             });
-            drop(session);
         }
         Ok(())
     }
 }
 
+fn clear_active_turn(
+    sessions: &Arc<Mutex<HashMap<AgentSessionId, ActiveCliSession>>>,
+    session_id: &AgentSessionId,
+    turn_id: u64,
+) {
+    if let Some(entry) = lock_unpoisoned(sessions).get_mut(session_id)
+        && entry
+            .active_turn
+            .as_ref()
+            .is_some_and(|(active_id, _)| *active_id == turn_id)
+    {
+        entry.active_turn = None;
+    }
+}
+
 fn prepare_mcp_wiring(
     spec: &AgentSessionSpec,
-    workspace_dir: &Path,
-    scratch_workspace: bool,
-) -> Result<Option<PathBuf>, PodraError> {
+    correlation_key: &str,
+) -> Result<SessionMcpWiring, PodraError> {
     let mut mcp_args = Vec::new();
     if let Some(ref sock) = spec.custom_socket {
         mcp_args.push("--socket".to_owned());
@@ -271,76 +345,106 @@ fn prepare_mcp_wiring(
     mcp_args.push("--agent".to_owned());
     mcp_args.push(spec.runtime.display_name().to_owned());
     mcp_args.push("--worktree".to_owned());
-    mcp_args.push(spec.label.clone());
+    mcp_args.push(correlation_key.to_owned());
 
     match spec.runtime {
         AgentRuntimeKind::ClaudeCode => {
-            let tmp_path = std::env::temp_dir().join(format!(
-                "podra-claude-mcp-{}.json",
-                uuid::Uuid::new_v4().simple()
-            ));
+            let tmp_path = write_temp_mcp_json("podra-claude-mcp", &spec.podra_bin, &mcp_args)?;
+            let path_str = tmp_path.to_string_lossy().into_owned();
+            Ok(SessionMcpWiring {
+                temp_file: Some(tmp_path),
+                extra_args: vec!["--mcp-config".to_owned(), path_str],
+                extra_env: Vec::new(),
+            })
+        }
+        AgentRuntimeKind::GeminiCli => {
+            let tmp_path = write_temp_mcp_json("podra-gemini-mcp", &spec.podra_bin, &mcp_args)?;
+            let path_str = tmp_path.to_string_lossy().into_owned();
+            Ok(SessionMcpWiring {
+                temp_file: Some(tmp_path),
+                extra_args: Vec::new(),
+                extra_env: vec![("GEMINI_CLI_SYSTEM_SETTINGS_PATH".to_owned(), path_str)],
+            })
+        }
+        AgentRuntimeKind::OpenCode => {
+            let mut cmd_vec = Vec::with_capacity(1 + mcp_args.len());
+            cmd_vec.push(spec.podra_bin.to_string_lossy().into_owned());
+            cmd_vec.extend(mcp_args);
             let payload = json!({
-                "mcpServers": {
+                "mcp": {
                     "podra": {
-                        "command": spec.podra_bin.to_string_lossy(),
-                        "args": mcp_args
+                        "type": "local",
+                        "command": cmd_vec,
+                        "enabled": true
                     }
                 }
             });
-            let bytes =
-                serde_json::to_vec_pretty(&payload).map_err(|err| PodraError::Protocol {
-                    message: format!("failed to serialize Claude MCP config: {err}"),
-                })?;
-            fs::write(&tmp_path, bytes).map_err(|err| PodraError::Transport {
-                message: format!(
-                    "failed to write temp Claude MCP config {}: {err}",
-                    tmp_path.display()
-                ),
+            let content = serde_json::to_string(&payload).map_err(|err| PodraError::Protocol {
+                message: format!("failed to serialize OpenCode MCP config: {err}"),
             })?;
-            Ok(Some(tmp_path))
+            Ok(SessionMcpWiring {
+                temp_file: None,
+                extra_args: Vec::new(),
+                extra_env: vec![("OPENCODE_CONFIG_CONTENT".to_owned(), content)],
+            })
         }
-        AgentRuntimeKind::GeminiCli if scratch_workspace => {
-            let gemini_dir = workspace_dir.join(".gemini");
-            fs::create_dir_all(&gemini_dir).map_err(|err| PodraError::Transport {
-                message: format!("failed to create {}: {err}", gemini_dir.display()),
-            })?;
-            let settings_path = gemini_dir.join("settings.json");
-            let payload = json!({
-                "mcpServers": {
-                    "podra": {
-                        "command": spec.podra_bin.to_string_lossy(),
-                        "args": mcp_args
-                    }
-                }
-            });
-            let bytes =
-                serde_json::to_vec_pretty(&payload).map_err(|err| PodraError::Protocol {
-                    message: format!("failed to serialize Gemini MCP config: {err}"),
-                })?;
-            fs::write(&settings_path, bytes).map_err(|err| PodraError::Transport {
-                message: format!("failed to write {}: {err}", settings_path.display()),
-            })?;
-            Ok(None)
-        }
-        AgentRuntimeKind::GeminiCli | AgentRuntimeKind::Codex | AgentRuntimeKind::OpenCode => {
-            if let Some(home) = dirs::home_dir() {
-                enable_podra_mcp(
-                    spec.runtime.mcp_client_kind(),
-                    &home,
-                    &spec.podra_bin,
-                    spec.custom_socket.as_deref(),
-                )?;
+        AgentRuntimeKind::Codex => {
+            let cmd_toml =
+                toml_edit::Value::from(spec.podra_bin.to_string_lossy().as_ref()).to_string();
+            let mut args_arr = toml_edit::Array::new();
+            for arg in &mcp_args {
+                args_arr.push(arg.as_str());
             }
-            Ok(None)
+            let args_toml = toml_edit::Value::Array(args_arr).to_string();
+            Ok(SessionMcpWiring {
+                temp_file: None,
+                extra_args: vec![
+                    "-c".to_owned(),
+                    format!("mcp_servers.podra.command={cmd_toml}"),
+                    "-c".to_owned(),
+                    format!("mcp_servers.podra.args={args_toml}"),
+                    "-c".to_owned(),
+                    "mcp_servers.podra.enabled=true".to_owned(),
+                ],
+                extra_env: Vec::new(),
+            })
         }
     }
+}
+
+fn write_temp_mcp_json(
+    prefix: &str,
+    podra_bin: &std::path::Path,
+    mcp_args: &[String],
+) -> Result<PathBuf, PodraError> {
+    let tmp_path =
+        std::env::temp_dir().join(format!("{prefix}-{}.json", uuid::Uuid::new_v4().simple()));
+    let payload = json!({
+        "mcpServers": {
+            "podra": {
+                "command": podra_bin.to_string_lossy(),
+                "args": mcp_args
+            }
+        }
+    });
+    let bytes = serde_json::to_vec_pretty(&payload).map_err(|err| PodraError::Protocol {
+        message: format!("failed to serialize MCP config: {err}"),
+    })?;
+    fs::write(&tmp_path, bytes).map_err(|err| PodraError::Transport {
+        message: format!(
+            "failed to write temp MCP config {}: {err}",
+            tmp_path.display()
+        ),
+    })?;
+    Ok(tmp_path)
 }
 
 fn build_turn_args(
     runtime: AgentRuntimeKind,
     prompt: &str,
     provider_session_id: Option<&str>,
-    temp_mcp_config: Option<&Path>,
+    extra_args: &[String],
+    scratch_workspace: bool,
 ) -> Vec<String> {
     let mut args = Vec::new();
     match runtime {
@@ -360,10 +464,7 @@ fn build_turn_args(
             args.push("--output-format".to_owned());
             args.push("stream-json".to_owned());
             args.push("--verbose".to_owned());
-            if let Some(cfg) = temp_mcp_config {
-                args.push("--mcp-config".to_owned());
-                args.push(cfg.to_string_lossy().into_owned());
-            }
+            args.extend(extra_args.iter().cloned());
             if let Some(sid) = provider_session_id {
                 args.push("--resume".to_owned());
                 args.push(sid.to_owned());
@@ -371,6 +472,10 @@ fn build_turn_args(
         }
         AgentRuntimeKind::Codex => {
             args.push("exec".to_owned());
+            if scratch_workspace {
+                args.push("--skip-git-repo-check".to_owned());
+            }
+            args.extend(extra_args.iter().cloned());
             if let Some(sid) = provider_session_id {
                 args.push("resume".to_owned());
                 args.push(sid.to_owned());
@@ -396,6 +501,18 @@ fn build_turn_args(
 /// [`AgentSessionEvent`]s. Unrecognized or non-JSON lines are safely ignored.
 #[must_use]
 pub fn parse_ndjson_event(runtime: AgentRuntimeKind, line: &str) -> Vec<AgentSessionEvent> {
+    let mut tool_names = HashMap::new();
+    parse_ndjson_event_with_state(runtime, line, &mut tool_names)
+}
+
+/// Stateful variant of [`parse_ndjson_event`] that retains `tool_id` → `tool_name` mappings across
+/// lines within a turn (required for Gemini CLI `tool_result` correlation).
+#[must_use]
+pub fn parse_ndjson_event_with_state(
+    runtime: AgentRuntimeKind,
+    line: &str,
+    tool_names: &mut HashMap<String, String>,
+) -> Vec<AgentSessionEvent> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return Vec::new();
@@ -439,6 +556,11 @@ pub fn parse_ndjson_event(runtime: AgentRuntimeKind, line: &str) -> Vec<AgentSes
                     .or_else(|| val.get("name"))
                     .and_then(Value::as_str)
                 {
+                    if let Some(tool_id) = val.get("tool_id").and_then(Value::as_str)
+                        && !tool_id.is_empty()
+                    {
+                        tool_names.insert(tool_id.to_owned(), name.to_owned());
+                    }
                     events.push(AgentSessionEvent::ToolActivity {
                         name: name.to_owned(),
                         status: ToolActivityStatus::Running,
@@ -450,16 +572,19 @@ pub fn parse_ndjson_event(runtime: AgentRuntimeKind, line: &str) -> Vec<AgentSes
                     .get("tool_name")
                     .or_else(|| val.get("name"))
                     .and_then(Value::as_str)
-                    .unwrap_or("tool");
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        val.get("tool_id")
+                            .and_then(Value::as_str)
+                            .and_then(|id| tool_names.remove(id))
+                    })
+                    .unwrap_or_else(|| "tool".to_owned());
                 let status = if val.get("status").and_then(Value::as_str) == Some("error") {
                     ToolActivityStatus::Failed
                 } else {
                     ToolActivityStatus::Succeeded
                 };
-                events.push(AgentSessionEvent::ToolActivity {
-                    name: name.to_owned(),
-                    status,
-                });
+                events.push(AgentSessionEvent::ToolActivity { name, status });
             }
             "result" => events.push(AgentSessionEvent::TurnFinished),
             "error" => {

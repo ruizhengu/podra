@@ -107,7 +107,10 @@ impl PodraWorkstation {
             })
             .child(
                 div()
+                    .id("agent-rail-scroll")
                     .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
                     .flex()
                     .flex_col()
                     .when(is_empty && !self.add_agent_open, |this| {
@@ -559,9 +562,7 @@ impl PodraWorkstation {
 
         let sid_select = session.id.clone();
         let sid_stop = session.id.clone();
-        let dev_takeover = bound_device.clone();
-        let dev_snapshot = bound_device.clone();
-        let dev_handback = bound_device;
+        let dev_takeover = bound_device;
 
         div()
             .w_full()
@@ -582,8 +583,7 @@ impl PodraWorkstation {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |view, _, _, cx| {
-                            view.store.active_session = Some(sid_select.clone());
-                            cx.notify();
+                            view.on_select_agent_session(sid_select.clone(), cx);
                         }),
                     )
                     .child(
@@ -633,6 +633,7 @@ impl PodraWorkstation {
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |view, _, _, cx| {
+                                            cx.stop_propagation();
                                             view.on_stop_agent_session(sid_stop.clone(), cx);
                                         }),
                                     )
@@ -661,83 +662,8 @@ impl PodraWorkstation {
                 this.child(div().flex().flex_col().gap_1().children(action_lines))
             })
             // Take Over / Save Snapshot / Hand Back controls when bound to a Fleet device.
-            .when(dev_takeover.is_some(), |this| {
-                this.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .when(!is_paused, |row| {
-                            row.when_some(dev_takeover, |inner, dev_id| {
-                                inner.child(
-                                    div()
-                                        .px_3()
-                                        .py_1()
-                                        .rounded(px(6.0))
-                                        .bg(color(BG_PILL))
-                                        .hover(|s| s.bg(color(BG_HOVER)))
-                                        .border_1()
-                                        .border_color(color(BORDER_HAIRLINE))
-                                        .text_size(px(12.0))
-                                        .text_color(color(TEXT_PRIMARY))
-                                        .cursor_pointer()
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |view, _, _, cx| {
-                                                view.on_take_over(dev_id.clone(), cx);
-                                            }),
-                                        )
-                                        .child("Take Over"),
-                                )
-                            })
-                        })
-                        .when(is_paused, |row| {
-                            row.when_some(dev_snapshot, |inner, dev_id| {
-                                inner.child(
-                                    div()
-                                        .px_3()
-                                        .py_1()
-                                        .rounded(px(6.0))
-                                        .bg(color(BG_PILL))
-                                        .hover(|s| s.bg(color(BG_HOVER)))
-                                        .border_1()
-                                        .border_color(color(BORDER_HAIRLINE))
-                                        .text_size(px(12.0))
-                                        .text_color(color(TEXT_PRIMARY))
-                                        .cursor_pointer()
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |view, _, _, cx| {
-                                                view.on_save_snapshot(dev_id.clone(), cx);
-                                            }),
-                                        )
-                                        .child("Save Snapshot"),
-                                )
-                            })
-                            .when_some(
-                                dev_handback,
-                                |inner, dev_id| {
-                                    inner.child(
-                                        div()
-                                            .px_3()
-                                            .py_1()
-                                            .rounded(px(6.0))
-                                            .bg(color(BTN_PRIMARY_BG))
-                                            .text_size(px(12.0))
-                                            .text_color(color(BTN_PRIMARY_FG))
-                                            .cursor_pointer()
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |view, _, _, cx| {
-                                                    view.on_hand_back(dev_id.clone(), cx);
-                                                }),
-                                            )
-                                            .child("Hand Back"),
-                                    )
-                                },
-                            )
-                        }),
-                )
+            .when_some(dev_takeover, |this, dev_id| {
+                this.child(self.render_takeover_controls(Some(dev_id), is_paused, cx))
             })
             // Native prompt bar on the active session card.
             .when(is_active, |this| this.child(self.prompt_input.clone()))
@@ -790,8 +716,6 @@ impl PodraWorkstation {
             .collect();
 
         let device_for_takeover = row.bound_device.clone();
-        let device_for_snapshot = row.bound_device.clone();
-        let device_for_handback = row.bound_device.clone();
 
         div()
             .w_full()
@@ -856,81 +780,89 @@ impl PodraWorkstation {
             .when(!action_lines.is_empty(), |this| {
                 this.child(div().flex().flex_col().gap_1().children(action_lines))
             })
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .when(!is_paused, |this| {
-                        this.when_some(device_for_takeover, |inner, dev_id| {
-                            inner.child(
-                                div()
-                                    .px_3()
-                                    .py_1()
-                                    .rounded(px(6.0))
-                                    .bg(color(BG_PILL))
-                                    .hover(|s| s.bg(color(BG_HOVER)))
-                                    .border_1()
-                                    .border_color(color(BORDER_HAIRLINE))
-                                    .text_size(px(12.0))
-                                    .text_color(color(TEXT_PRIMARY))
-                                    .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |view, _, _, cx| {
-                                            view.on_take_over(dev_id.clone(), cx);
-                                        }),
-                                    )
-                                    .child("Take Over"),
+            .child(self.render_takeover_controls(device_for_takeover, is_paused, cx))
+    }
+
+    fn render_takeover_controls(
+        &self,
+        bound_device: Option<podra_core::DeviceId>,
+        is_paused: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let dev_takeover = bound_device.clone();
+        let dev_snapshot = bound_device.clone();
+        let dev_handback = bound_device;
+
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .when(!is_paused, |this| {
+                this.when_some(dev_takeover, |inner, dev_id| {
+                    inner.child(
+                        div()
+                            .px_3()
+                            .py_1()
+                            .rounded(px(6.0))
+                            .bg(color(BG_PILL))
+                            .hover(|s| s.bg(color(BG_HOVER)))
+                            .border_1()
+                            .border_color(color(BORDER_HAIRLINE))
+                            .text_size(px(12.0))
+                            .text_color(color(TEXT_PRIMARY))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |view, _, _, cx| {
+                                    view.on_take_over(dev_id.clone(), cx);
+                                }),
                             )
-                        })
-                    })
-                    .when(is_paused, |this| {
-                        this.when_some(device_for_snapshot, |inner, dev_id| {
-                            inner.child(
-                                div()
-                                    .px_3()
-                                    .py_1()
-                                    .rounded(px(6.0))
-                                    .bg(color(BG_PILL))
-                                    .hover(|s| s.bg(color(BG_HOVER)))
-                                    .border_1()
-                                    .border_color(color(BORDER_HAIRLINE))
-                                    .text_size(px(12.0))
-                                    .text_color(color(TEXT_PRIMARY))
-                                    .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |view, _, _, cx| {
-                                            view.on_save_snapshot(dev_id.clone(), cx);
-                                        }),
-                                    )
-                                    .child("Save Snapshot"),
+                            .child("Take Over"),
+                    )
+                })
+            })
+            .when(is_paused, |this| {
+                this.when_some(dev_snapshot, |inner, dev_id| {
+                    inner.child(
+                        div()
+                            .px_3()
+                            .py_1()
+                            .rounded(px(6.0))
+                            .bg(color(BG_PILL))
+                            .hover(|s| s.bg(color(BG_HOVER)))
+                            .border_1()
+                            .border_color(color(BORDER_HAIRLINE))
+                            .text_size(px(12.0))
+                            .text_color(color(TEXT_PRIMARY))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |view, _, _, cx| {
+                                    view.on_save_snapshot(dev_id.clone(), cx);
+                                }),
                             )
-                        })
-                        .when_some(
-                            device_for_handback,
-                            |inner, dev_id| {
-                                inner.child(
-                                    div()
-                                        .px_3()
-                                        .py_1()
-                                        .rounded(px(6.0))
-                                        .bg(color(BTN_PRIMARY_BG))
-                                        .text_size(px(12.0))
-                                        .text_color(color(BTN_PRIMARY_FG))
-                                        .cursor_pointer()
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |view, _, _, cx| {
-                                                view.on_hand_back(dev_id.clone(), cx);
-                                            }),
-                                        )
-                                        .child("Hand Back"),
-                                )
-                            },
-                        )
-                    }),
-            )
+                            .child("Save Snapshot"),
+                    )
+                })
+                .when_some(dev_handback, |inner, dev_id| {
+                    inner.child(
+                        div()
+                            .px_3()
+                            .py_1()
+                            .rounded(px(6.0))
+                            .bg(color(BTN_PRIMARY_BG))
+                            .text_size(px(12.0))
+                            .text_color(color(BTN_PRIMARY_FG))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |view, _, _, cx| {
+                                    view.on_hand_back(dev_id.clone(), cx);
+                                }),
+                            )
+                            .child("Hand Back"),
+                    )
+                })
+            })
     }
 }

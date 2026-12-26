@@ -444,7 +444,13 @@ async fn fake_agent_runtime_and_app_store_correlate_with_fleet_without_duplicate
     let mut handle = runtime.start_session(spec.clone()).await.expect("start");
     let sid = handle.session_id.clone();
     let ws_label = spec.display_workspace(&handle.workspace_dir);
-    store.register_in_app_session(sid.clone(), handle.runtime, handle.label.clone(), ws_label);
+    store.register_in_app_session(
+        sid.clone(),
+        handle.correlation_key.clone(),
+        handle.runtime,
+        handle.label.clone(),
+        ws_label,
+    );
     assert_eq!(store.total_agent_count(), 1);
     assert_eq!(store.external_agents().len(), 0);
 
@@ -616,5 +622,310 @@ fn parse_ndjson_event_normalizes_gemini_claude_codex_and_opencode_streams() {
                 text: "Inspecting hierarchy".to_owned(),
             },
         ]
+    );
+}
+
+#[tokio::test]
+async fn regression_unique_correlation_verbatim_deltas_tool_id_and_takeover_stop() {
+    use std::collections::HashMap;
+
+    use podra_app::agent::{
+        AgentRuntime, AgentRuntimeKind, AgentSessionEvent, AgentSessionSpec, FakeAgentRuntime,
+        ToolActivityStatus, parse_ndjson_event_with_state, resolve_binary_in_dirs,
+    };
+    use podra_app::store::ChatRole;
+
+    // 1. Executable check (#11): non-executable file in earlier dir is skipped.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir_a = tempfile::tempdir().expect("dir_a");
+        let dir_b = tempfile::tempdir().expect("dir_b");
+        let non_exec = dir_a.path().join("gemini");
+        let exec = dir_b.path().join("gemini");
+        std::fs::write(&non_exec, "#!/bin/sh\n").expect("write non_exec");
+        std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod 644");
+        std::fs::write(&exec, "#!/bin/sh\n").expect("write exec");
+        std::fs::set_permissions(&exec, std::fs::Permissions::from_mode(0o755)).expect("chmod 755");
+        assert_eq!(
+            resolve_binary_in_dirs(
+                "gemini",
+                &[dir_a.path().to_path_buf(), dir_b.path().to_path_buf()]
+            ),
+            Some(exec)
+        );
+    }
+
+    // 2. Gemini tool_id correlation (#7).
+    let mut tool_names = HashMap::new();
+    let start_evs = parse_ndjson_event_with_state(
+        AgentRuntimeKind::GeminiCli,
+        r#"{"type":"tool_use","tool_id":"call-42","tool_name":"podra_screenshot"}"#,
+        &mut tool_names,
+    );
+    assert_eq!(
+        start_evs,
+        vec![AgentSessionEvent::ToolActivity {
+            name: "podra_screenshot".to_owned(),
+            status: ToolActivityStatus::Running,
+        }]
+    );
+    let result_evs = parse_ndjson_event_with_state(
+        AgentRuntimeKind::GeminiCli,
+        r#"{"type":"tool_result","tool_id":"call-42","status":"success"}"#,
+        &mut tool_names,
+    );
+    assert_eq!(
+        result_evs,
+        vec![AgentSessionEvent::ToolActivity {
+            name: "podra_screenshot".to_owned(),
+            status: ToolActivityStatus::Succeeded,
+        }]
+    );
+
+    // 3. Verbatim streaming deltas (#12) + unique correlation keys (#16) + stop during HumanTakeover (#10).
+    let backend = Arc::new(FakeDeviceBackend::new());
+    let fleet = Arc::new(Fleet::with_memory_probe(
+        backend,
+        FleetConfig::default(),
+        Arc::new(FakeMemoryProbe::new(34 * GIB)),
+    ));
+    let mut fleet_rx = fleet.subscribe().await.expect("subscribe");
+    let mut store = AppStore::new(48 * GIB, 34 * GIB);
+    let fleet_ctrl: Arc<dyn FleetControl> = fleet.clone();
+    let runtime = FakeAgentRuntime::with_fleet(fleet_ctrl);
+
+    let spec = AgentSessionSpec {
+        runtime: AgentRuntimeKind::GeminiCli,
+        label: "session-1".to_owned(),
+        workspace_dir: None,
+        podra_bin: std::path::PathBuf::from("/usr/local/bin/podra"),
+        custom_socket: None,
+    };
+
+    // Start two sessions with the EXACT same display label; correlation keys must not collide.
+    let mut h1 = runtime.start_session(spec.clone()).await.expect("start 1");
+    let h2 = runtime.start_session(spec.clone()).await.expect("start 2");
+    assert_ne!(h1.correlation_key, h2.correlation_key);
+
+    store.register_in_app_session(
+        h1.session_id.clone(),
+        h1.correlation_key.clone(),
+        h1.runtime,
+        h1.label.clone(),
+        "scratch".to_owned(),
+    );
+    store.register_in_app_session(
+        h2.session_id.clone(),
+        h2.correlation_key.clone(),
+        h2.runtime,
+        h2.label.clone(),
+        "scratch".to_owned(),
+    );
+
+    // Verbatim deltas: "Hel" + "lo" -> "Hello" (no inserted newline).
+    store.push_user_prompt(&h2.session_id, "hi".to_owned());
+    store.apply_agent_event(
+        &h2.session_id,
+        AgentSessionEvent::AssistantDelta {
+            text: "Hel".to_owned(),
+        },
+    );
+    store.apply_agent_event(
+        &h2.session_id,
+        AgentSessionEvent::AssistantDelta {
+            text: "lo".to_owned(),
+        },
+    );
+    assert!(store.active_session_is_streaming());
+    // Busy send error must preserve streaming state (#17).
+    store.push_send_error(&h2.session_id, "busy".to_owned(), true);
+    assert!(store.active_session_is_streaming());
+    let s2 = store
+        .in_app_sessions
+        .iter()
+        .find(|s| s.id == h2.session_id)
+        .expect("s2");
+    assert!(
+        s2.messages
+            .iter()
+            .any(|m| m.role == ChatRole::Assistant && m.text == "Hello")
+    );
+
+    // Drive h1 to acquire a device -> only h1 correlates, NOT h2 even though labels match!
+    runtime
+        .send_prompt(&h1.session_id, "check".to_owned())
+        .await
+        .expect("send h1");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let ev = tokio::time::timeout_at(deadline, h1.events.recv())
+            .await
+            .expect("timeout")
+            .expect("open");
+        if matches!(ev, AgentSessionEvent::TurnFinished) {
+            break;
+        }
+    }
+    drain_events(&mut fleet_rx, &mut store);
+
+    let s1 = store
+        .in_app_sessions
+        .iter()
+        .find(|s| s.id == h1.session_id)
+        .expect("s1");
+    let s2 = store
+        .in_app_sessions
+        .iter()
+        .find(|s| s.id == h2.session_id)
+        .expect("s2");
+    let row1 = store.fleet_row_for_session(s1).expect("h1 bound");
+    assert!(
+        store.fleet_row_for_session(s2).is_none(),
+        "h2 must not collide with h1's Fleet row"
+    );
+
+    // Stop h1 while paused in HumanTakeover -> force_release cleans up the device (#10).
+    let dev1 = row1.bound_device.clone().expect("dev1");
+    fleet.pause_for_human(&dev1).await.expect("pause");
+    runtime.stop_session(&h1.session_id).await.expect("stop h1");
+    store.remove_in_app_session(&h1.session_id);
+    drain_events(&mut fleet_rx, &mut store);
+    assert_eq!(store.wall_devices().len(), 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cli_agent_runtime_seam_wires_temp_mcp_config_streams_ndjson_and_cleans_up() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use podra_app::agent::{
+        AgentRuntime, AgentRuntimeKind, AgentSessionEvent, AgentSessionSpec, CliAgentRuntime,
+        ToolActivityStatus,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let stub_script = tmp.path().join("fake-gemini.sh");
+    let captured_cfg_path = tmp.path().join("captured-cfg-path.txt");
+
+    // Fake Gemini CLI stub that records GEMINI_CLI_SYSTEM_SETTINGS_PATH, streams NDJSON
+    // (including tool_use + tool_result with tool_id), and exits non-zero with empty stderr on "fail".
+    let script = format!(
+        r#"#!/bin/sh
+echo "$GEMINI_CLI_SYSTEM_SETTINGS_PATH" > "{}"
+if [ "$2" = "fail" ]; then
+  exit 7
+fi
+echo '{{"type":"init","session_id":"gem-seam-1"}}'
+echo '{{"type":"tool_use","tool_id":"t-1","tool_name":"podra_screenshot"}}'
+echo '{{"type":"tool_result","tool_id":"t-1","status":"success"}}'
+echo '{{"type":"message","role":"assistant","content":"Hel","delta":true}}'
+echo '{{"type":"message","role":"assistant","content":"lo","delta":true}}'
+echo '{{"type":"result","status":"success"}}'
+"#,
+        captured_cfg_path.display()
+    );
+    std::fs::write(&stub_script, script).expect("write stub");
+    std::fs::set_permissions(&stub_script, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod stub");
+
+    let runtime =
+        CliAgentRuntime::new().with_binary_override(AgentRuntimeKind::GeminiCli, stub_script);
+    let mut handle = runtime
+        .start_session(AgentSessionSpec {
+            runtime: AgentRuntimeKind::GeminiCli,
+            label: "session-1".to_owned(),
+            workspace_dir: None,
+            podra_bin: std::path::PathBuf::from("/usr/local/bin/podra"),
+            custom_socket: Some(std::path::PathBuf::from("/tmp/test-podra.sock")),
+        })
+        .await
+        .expect("start_session");
+
+    assert!(handle.workspace_dir.is_dir());
+
+    // Turn 1: happy path NDJSON streaming + tool_id correlation + immediate follow-up acceptance.
+    runtime
+        .send_prompt(&handle.session_id, "hello".to_owned())
+        .await
+        .expect("send turn 1");
+
+    let mut events = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let ev = tokio::time::timeout_at(deadline, handle.events.recv())
+            .await
+            .expect("timeout turn 1")
+            .expect("open");
+        let done = matches!(ev, AgentSessionEvent::TurnFinished);
+        events.push(ev);
+        if done {
+            break;
+        }
+    }
+    assert!(events.contains(&AgentSessionEvent::ToolActivity {
+        name: "podra_screenshot".to_owned(),
+        status: ToolActivityStatus::Succeeded,
+    }));
+
+    // Verify per-session temp MCP JSON was created with unique correlation_key and custom socket.
+    let cfg_path_str = std::fs::read_to_string(&captured_cfg_path)
+        .expect("read captured path")
+        .trim()
+        .to_owned();
+    let cfg_path = std::path::PathBuf::from(&cfg_path_str);
+    assert!(cfg_path.is_file(), "temp Gemini MCP config must exist");
+    let cfg_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg_path).expect("read cfg"))
+            .expect("valid json");
+    let args = cfg_json["mcpServers"]["podra"]["args"]
+        .as_array()
+        .expect("args");
+    assert!(
+        args.iter()
+            .any(|a| a.as_str() == Some("/tmp/test-podra.sock"))
+    );
+    assert!(
+        args.iter()
+            .any(|a| a.as_str() == Some(handle.correlation_key.as_str()))
+    );
+
+    // Turn 2: immediately send follow-up after TurnFinished (#2) and verify non-zero empty-stderr
+    // exit emits an Error event (#3).
+    runtime
+        .send_prompt(&handle.session_id, "fail".to_owned())
+        .await
+        .expect("immediate follow-up after TurnFinished must succeed");
+    let mut saw_error = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let ev = tokio::time::timeout_at(deadline, handle.events.recv())
+            .await
+            .expect("timeout turn 2")
+            .expect("open");
+        if let AgentSessionEvent::Error { ref message } = ev
+            && message.contains('7')
+        {
+            saw_error = true;
+        }
+        if matches!(ev, AgentSessionEvent::TurnFinished) {
+            break;
+        }
+    }
+    assert!(saw_error, "non-zero exit with empty stderr must emit Error");
+
+    // Stop session -> cleans up both scratch workspace AND temp MCP config file.
+    runtime
+        .stop_session(&handle.session_id)
+        .await
+        .expect("stop_session");
+    assert!(
+        !cfg_path.exists(),
+        "temp MCP config must be deleted on stop_session"
+    );
+    assert!(
+        !handle.workspace_dir.exists(),
+        "scratch workspace must be deleted on stop_session"
     );
 }

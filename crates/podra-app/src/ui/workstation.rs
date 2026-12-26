@@ -53,6 +53,7 @@ pub struct PodraWorkstation {
     pub(super) agent_runtimes: Vec<AgentRuntimeAvailability>,
     pub(super) mcp_clients: Vec<McpClientStatus>,
     pub(super) prompt_input: Entity<PromptInput>,
+    next_session_num: usize,
 }
 
 /// Injected runtime seams and initial state for [`PodraWorkstation`].
@@ -95,6 +96,7 @@ impl PodraWorkstation {
             agent_runtimes: Vec::new(),
             mcp_clients: Vec::new(),
             prompt_input,
+            next_session_num: 1,
         }
     }
 
@@ -334,9 +336,23 @@ impl PodraWorkstation {
         .detach();
     }
 
+    pub(super) fn sync_prompt_input_disabled(&mut self, cx: &mut Context<Self>) {
+        let busy = self.store.active_session_is_streaming();
+        self.prompt_input.update(cx, |input, cx| {
+            input.set_disabled(busy, cx);
+        });
+    }
+
+    pub(super) fn on_select_agent_session(&mut self, sid: AgentSessionId, cx: &mut Context<Self>) {
+        self.store.active_session = Some(sid);
+        self.sync_prompt_input_disabled(cx);
+        cx.notify();
+    }
+
     pub(super) fn on_start_agent_session(&mut self, cx: &mut Context<Self>) {
         let runtime = self.selected_runtime;
-        let next_num = self.store.in_app_sessions.len() + 1;
+        let next_num = self.next_session_num;
+        self.next_session_num = self.next_session_num.saturating_add(1);
         let label = format!("session-{next_num}");
         let spec = AgentSessionSpec {
             runtime,
@@ -350,12 +366,14 @@ impl PodraWorkstation {
 
         cx.spawn(async move |this, cx| {
             let spec_for_label = spec.clone();
+            let runtime_for_start = Arc::clone(&agent_runtime);
             let res = rt
-                .spawn(async move { agent_runtime.start_session(spec).await })
+                .spawn(async move { runtime_for_start.start_session(spec).await })
                 .await;
             match res {
                 Ok(Ok(handle)) => {
                     let sid = handle.session_id.clone();
+                    let correlation_key = handle.correlation_key;
                     let runtime_kind = handle.runtime;
                     let label = handle.label;
                     let ws_label = spec_for_label.display_workspace(&handle.workspace_dir);
@@ -363,15 +381,20 @@ impl PodraWorkstation {
                     let updated = this.update(cx, |view, cx| {
                         view.store.register_in_app_session(
                             sid.clone(),
+                            correlation_key,
                             runtime_kind,
                             label,
                             ws_label,
                         );
                         view.add_agent_open = false;
                         view.store.status_banner = None;
+                        view.sync_prompt_input_disabled(cx);
                         cx.notify();
                     });
                     if updated.is_err() {
+                        let _ = rt
+                            .spawn(async move { agent_runtime.stop_session(&sid).await })
+                            .await;
                         return;
                     }
 
@@ -390,15 +413,7 @@ impl PodraWorkstation {
                         let sid_for_ev = sid.clone();
                         let ok = this.update(cx, |view, cx| {
                             view.store.apply_agent_event(&sid_for_ev, ev);
-                            let busy = view
-                                .store
-                                .in_app_sessions
-                                .iter()
-                                .find(|s| Some(&s.id) == view.store.active_session.as_ref())
-                                .is_some_and(|s| s.is_streaming);
-                            view.prompt_input.update(cx, |input, cx| {
-                                input.set_disabled(busy, cx);
-                            });
+                            view.sync_prompt_input_disabled(cx);
                             cx.notify();
                         });
                         if ok.is_err() {
@@ -422,9 +437,11 @@ impl PodraWorkstation {
         let Some(sid) = self.store.active_session.clone() else {
             return;
         };
+        if self.store.active_session_is_streaming() {
+            return;
+        }
         self.store.push_user_prompt(&sid, prompt.clone());
-        self.prompt_input
-            .update(cx, |input, cx| input.set_disabled(true, cx));
+        self.sync_prompt_input_disabled(cx);
         cx.notify();
 
         let agent_runtime = Arc::clone(&self.agent_runtime);
@@ -435,15 +452,11 @@ impl PodraWorkstation {
                 .spawn(async move { agent_runtime.send_prompt(&sid, prompt).await })
                 .await;
             if let Ok(Err(err)) = res {
+                let preserve_streaming = matches!(err, podra_core::PodraError::Protocol { .. });
                 let _ = this.update(cx, |view, cx| {
-                    view.store.apply_agent_event(
-                        &sid_for_err,
-                        crate::agent::AgentSessionEvent::Error {
-                            message: err.to_string(),
-                        },
-                    );
-                    view.prompt_input
-                        .update(cx, |input, cx| input.set_disabled(false, cx));
+                    view.store
+                        .push_send_error(&sid_for_err, err.to_string(), preserve_streaming);
+                    view.sync_prompt_input_disabled(cx);
                     cx.notify();
                 });
             }
@@ -453,8 +466,7 @@ impl PodraWorkstation {
 
     pub(super) fn on_stop_agent_session(&mut self, sid: AgentSessionId, cx: &mut Context<Self>) {
         self.store.remove_in_app_session(&sid);
-        self.prompt_input
-            .update(cx, |input, cx| input.set_disabled(false, cx));
+        self.sync_prompt_input_disabled(cx);
         cx.notify();
 
         let agent_runtime = Arc::clone(&self.agent_runtime);
@@ -1040,6 +1052,8 @@ impl Render for PodraWorkstation {
             .child(
                 div()
                     .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
                     .w_full()
                     .flex()
                     .flex_row()

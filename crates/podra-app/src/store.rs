@@ -29,6 +29,8 @@ pub struct ChatMessage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InAppSession {
     pub id: AgentSessionId,
+    /// Unique, immutable correlation key matching `Fleet`'s `AgentIdentity::worktree`.
+    pub correlation_key: String,
     pub runtime: AgentRuntimeKind,
     pub label: String,
     pub workspace_label: String,
@@ -241,12 +243,14 @@ impl AppStore {
     pub fn register_in_app_session(
         &mut self,
         id: AgentSessionId,
+        correlation_key: String,
         runtime: AgentRuntimeKind,
         label: String,
         workspace_label: String,
     ) {
         self.in_app_sessions.push(InAppSession {
             id: id.clone(),
+            correlation_key,
             runtime,
             label,
             workspace_label,
@@ -255,6 +259,41 @@ impl AppStore {
             is_streaming: false,
         });
         self.active_session = Some(id);
+    }
+
+    /// Returns whether the currently selected in-app session is actively streaming a turn.
+    #[must_use]
+    pub fn active_session_is_streaming(&self) -> bool {
+        self.active_session
+            .as_ref()
+            .and_then(|active| self.in_app_sessions.iter().find(|s| &s.id == active))
+            .is_some_and(|s| s.is_streaming)
+    }
+
+    /// Appends a send-failure error to an in-app session without falsely clearing `is_streaming`
+    /// when a concurrent turn is still in progress.
+    pub fn push_send_error(
+        &mut self,
+        session_id: &AgentSessionId,
+        message: String,
+        preserve_streaming: bool,
+    ) {
+        if let Some(session) = self
+            .in_app_sessions
+            .iter_mut()
+            .find(|s| &s.id == session_id)
+        {
+            push_bounded_message(
+                &mut session.messages,
+                ChatMessage {
+                    role: ChatRole::Error,
+                    text: message,
+                },
+            );
+            if !preserve_streaming {
+                session.is_streaming = false;
+            }
+        }
     }
 
     /// Appends a user prompt to an in-app session and marks it as streaming.
@@ -291,9 +330,6 @@ impl AppStore {
                     && last.role == ChatRole::Assistant
                     && session.is_streaming
                 {
-                    if !last.text.is_empty() && !last.text.ends_with('\n') {
-                        last.text.push('\n');
-                    }
                     last.text.push_str(&text);
                 } else {
                     push_bounded_message(
@@ -343,7 +379,6 @@ impl AppStore {
                         text: message,
                     },
                 );
-                session.is_streaming = false;
             }
             AgentSessionEvent::Exited { .. } => {
                 session.is_streaming = false;
@@ -360,12 +395,12 @@ impl AppStore {
     }
 
     /// Finds the correlated `Fleet` [`AgentRow`] (lease, takeover state, MCP stream) for an in-app
-    /// session, matching on the session's `worktree` label.
+    /// session, matching on the session's unique `correlation_key`.
     #[must_use]
     pub fn fleet_row_for_session(&self, session: &InAppSession) -> Option<&AgentRow> {
         self.agents
             .iter()
-            .find(|row| row.agent.worktree.as_deref() == Some(session.label.as_str()))
+            .find(|row| row.agent.worktree.as_deref() == Some(session.correlation_key.as_str()))
     }
 
     /// Returns `Fleet` [`AgentRow`]s belonging to external MCP clients (not correlated with an
@@ -378,7 +413,7 @@ impl AppStore {
                 !self
                     .in_app_sessions
                     .iter()
-                    .any(|s| row.agent.worktree.as_deref() == Some(s.label.as_str()))
+                    .any(|s| row.agent.worktree.as_deref() == Some(s.correlation_key.as_str()))
             })
             .collect()
     }
