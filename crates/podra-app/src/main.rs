@@ -6,9 +6,10 @@ use std::sync::Arc;
 
 use gpui::{App, Bounds, WindowBounds, WindowOptions, prelude::*, px, size};
 use gpui_platform::application;
+use podra_app::agent::{AgentRuntime, CliAgentRuntime, FakeAgentRuntime};
 use podra_app::mcp_config::resolve_podra_cli_binary;
 use podra_app::store::AppStore;
-use podra_app::ui::PodraWorkstation;
+use podra_app::ui::{PodraWorkstation, WorkstationDeps};
 use podra_app::video::{FakeFrameSource, FrameSource, ScrcpyConfig, ScrcpyFrameSource};
 use podra_core::testing::{FakeDeviceBackend, FakeMemoryProbe};
 use podra_core::{DaemonClient, Fleet, FleetConfig, FleetControl, MemoryProbe, SystemMemoryProbe};
@@ -61,6 +62,14 @@ fn query_host_total_ram_bytes(fallback: u64) -> u64 {
     fallback
 }
 
+struct RuntimeState {
+    fleet: Arc<dyn FleetControl>,
+    frame_source: Arc<dyn FrameSource>,
+    agent_runtime: Arc<dyn AgentRuntime>,
+    initial_store: AppStore,
+    socket_label: String,
+}
+
 fn main() {
     let (demo_mode, custom_socket) = parse_cli_args();
 
@@ -76,12 +85,7 @@ fn main() {
         }
     };
 
-    let (fleet, frame_source, initial_store, socket_label): (
-        Arc<dyn FleetControl>,
-        Arc<dyn FrameSource>,
-        AppStore,
-        String,
-    ) = if demo_mode {
+    let state = if demo_mode {
         rt.block_on(build_demo_state())
     } else {
         let socket_path = custom_socket
@@ -118,7 +122,14 @@ fn main() {
             }
         };
         let video: Arc<dyn FrameSource> = Arc::new(ScrcpyFrameSource::new(ScrcpyConfig::default()));
-        (client, video, store, label)
+        let runtime: Arc<dyn AgentRuntime> = Arc::new(CliAgentRuntime::new());
+        RuntimeState {
+            fleet: client,
+            frame_source: video,
+            agent_runtime: runtime,
+            initial_store: store,
+            socket_label: label,
+        }
     };
 
     let custom_socket_for_win = if demo_mode {
@@ -129,10 +140,11 @@ fn main() {
     let rt_handle = rt.handle().clone();
     application().run(move |cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(1440.0), px(900.0)), cx);
-        let fleet_for_win = Arc::clone(&fleet);
-        let video_for_win = Arc::clone(&frame_source);
-        let store_for_win = initial_store.clone();
-        let label_for_win = socket_label.clone();
+        let fleet_for_win = Arc::clone(&state.fleet);
+        let video_for_win = Arc::clone(&state.frame_source);
+        let agent_for_win = Arc::clone(&state.agent_runtime);
+        let store_for_win = state.initial_store.clone();
+        let label_for_win = state.socket_label.clone();
         let socket_for_win = custom_socket_for_win.clone();
         let rt_for_win = rt_handle.clone();
 
@@ -144,12 +156,16 @@ fn main() {
             move |_, cx| {
                 cx.new(|cx| {
                     let mut view = PodraWorkstation::new(
-                        fleet_for_win,
-                        video_for_win,
-                        rt_for_win,
-                        store_for_win,
-                        label_for_win,
-                        socket_for_win,
+                        WorkstationDeps {
+                            fleet: fleet_for_win,
+                            frame_source: video_for_win,
+                            agent_runtime: agent_for_win,
+                            rt: rt_for_win,
+                            initial_store: store_for_win,
+                            socket_label: label_for_win.into(),
+                            custom_socket: socket_for_win,
+                        },
+                        cx,
                     );
                     view.start_event_loop(cx);
                     view
@@ -161,14 +177,9 @@ fn main() {
     });
 }
 
-async fn build_demo_state() -> (
-    Arc<dyn FleetControl>,
-    Arc<dyn FrameSource>,
-    AppStore,
-    String,
-) {
+async fn build_demo_state() -> RuntimeState {
     let backend = Arc::new(FakeDeviceBackend::new());
-    let fleet = Arc::new(Fleet::with_memory_probe(
+    let fleet: Arc<dyn FleetControl> = Arc::new(Fleet::with_memory_probe(
         backend,
         FleetConfig::default(),
         Arc::new(FakeMemoryProbe::new(34 * GIB)),
@@ -176,11 +187,13 @@ async fn build_demo_state() -> (
 
     // Start cleanly with 0 devices and 0 agents; user clicks `+ Add Device` or `+ Add Agent`.
     let store = AppStore::new(48 * GIB, 34 * GIB);
+    let runtime: Arc<dyn AgentRuntime> = Arc::new(FakeAgentRuntime::with_fleet(Arc::clone(&fleet)));
 
-    (
-        fleet as Arc<dyn FleetControl>,
-        Arc::new(FakeFrameSource::new()) as Arc<dyn FrameSource>,
-        store,
-        "demo (in-process)".to_owned(),
-    )
+    RuntimeState {
+        fleet,
+        frame_source: Arc::new(FakeFrameSource::new()),
+        agent_runtime: runtime,
+        initial_store: store,
+        socket_label: "demo (in-process)".to_owned(),
+    }
 }
