@@ -30,11 +30,6 @@ impl AgentSessionId {
     }
 
     #[must_use]
-    pub fn new(id: impl Into<String>) -> Self {
-        Self(id.into())
-    }
-
-    #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -145,20 +140,34 @@ pub(super) fn resolve_cli_binary(name: &str) -> Option<PathBuf> {
     if let Some(home) = dirs::home_dir() {
         dirs_to_search.push(home.join(".local").join("bin"));
         dirs_to_search.push(home.join(".npm-global").join("bin"));
-        // Also probe nvm-managed Node bins (newest version first).
+        // Also probe nvm-managed Node bins (newest semver version first).
         let nvm_root = home.join(".nvm").join("versions").join("node");
         if let Ok(entries) = std::fs::read_dir(nvm_root) {
-            let mut node_bins: Vec<PathBuf> = entries
+            let mut node_bins: Vec<_> = entries
                 .flatten()
-                .map(|e| e.path().join("bin"))
-                .filter(|p| p.is_dir())
+                .filter_map(|e| {
+                    let bin = e.path().join("bin");
+                    if !bin.is_dir() {
+                        return None;
+                    }
+                    let ver = parse_semver_dir_name(&e.file_name().to_string_lossy());
+                    Some((ver, bin))
+                })
                 .collect();
-            node_bins.sort();
-            node_bins.reverse();
-            dirs_to_search.extend(node_bins);
+            node_bins.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+            dirs_to_search.extend(node_bins.into_iter().map(|(_, bin)| bin));
         }
     }
     resolve_binary_in_dirs(name, &dirs_to_search)
+}
+
+fn parse_semver_dir_name(name: &str) -> Option<(u32, u32, u32)> {
+    let trimmed = name.strip_prefix('v').unwrap_or(name);
+    let mut parts = trimmed.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let patch = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    Some((major, minor, patch))
 }
 
 /// Configuration for launching a new in-app agent session.

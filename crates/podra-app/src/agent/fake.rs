@@ -257,23 +257,31 @@ impl AgentRuntime for FakeAgentRuntime {
     async fn stop_session(&self, session_id: &AgentSessionId) -> Result<(), PodraError> {
         let removed = lock_unpoisoned(&self.sessions).remove(session_id);
         if let Some(mut entry) = removed {
-            // Await (rather than abort) any in-flight turn so an in-progress acquire/bind
-            // cleanly observes `!still_active` and releases its lease instead of leaking it.
-            if let Some((_, handle)) = entry.active_turn.take() {
-                let _ = handle.await;
-            }
-            if let (Some(fleet), Some(lease_id)) = (&self.fleet, entry.lease_id) {
+            // Release any known lease FIRST so an in-flight `exec` parked in HumanTakeover
+            // wakes up immediately instead of blocking `handle.await` until timeout.
+            let mut release_err = None;
+            if let (Some(fleet), Some(lease_id)) = (&self.fleet, entry.lease_id.take()) {
                 match fleet.release(&lease_id).await {
                     Ok(()) | Err(PodraError::InvalidLease { .. }) => {}
                     Err(PodraError::PausedByHuman { .. }) => {
-                        fleet.force_release(&lease_id).await?;
+                        if let Err(err) = fleet.force_release(&lease_id).await {
+                            release_err = Some(err);
+                        }
                     }
-                    Err(err) => return Err(err),
+                    Err(err) => release_err = Some(err),
                 }
+            }
+            // Now await any in-flight turn so an in-progress acquire/bind cleanly observes
+            // `!still_active` and releases its newly acquired lease.
+            if let Some((_, handle)) = entry.active_turn.take() {
+                let _ = handle.await;
             }
             let _ = entry.tx.send(AgentSessionEvent::Exited {
                 status_code: Some(0),
             });
+            if let Some(err) = release_err {
+                return Err(err);
+            }
         }
         Ok(())
     }

@@ -602,7 +602,10 @@ impl PodraWorkstation {
                                 div()
                                     .text_size(px(11.0))
                                     .text_color(color(TEXT_SUBTLE))
-                                    .child(session.workspace_label.clone()),
+                                    .child(format!(
+                                        "{} · {}",
+                                        session.label, session.workspace_label
+                                    )),
                             ),
                     )
                     .child(
@@ -655,10 +658,10 @@ impl PodraWorkstation {
                         .child(banner),
                 )
             })
-            .when(!message_lines.is_empty(), |this| {
+            .when(is_active && !message_lines.is_empty(), |this| {
                 this.child(div().flex().flex_col().gap_1().children(message_lines))
             })
-            .when(!action_lines.is_empty(), |this| {
+            .when(is_active && !action_lines.is_empty(), |this| {
                 this.child(div().flex().flex_col().gap_1().children(action_lines))
             })
             // Take Over / Save Snapshot / Hand Back controls when bound to a Fleet device.

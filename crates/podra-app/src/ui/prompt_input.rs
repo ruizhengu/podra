@@ -50,8 +50,11 @@ impl PromptInput {
     pub fn set_disabled(&mut self, disabled: bool, cx: &mut Context<Self>) {
         if self.disabled != disabled {
             self.disabled = disabled;
-            if disabled {
-                self.marked_range = None;
+            if disabled
+                && let Some(range) = self.marked_range.take()
+                && range.end <= self.content.len()
+            {
+                self.content.replace_range(range, "");
             }
             cx.notify();
         }
@@ -266,6 +269,7 @@ impl Render for PromptInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_focused = self.focus_handle.is_focused(window);
         let is_empty = self.content.is_empty();
+        let can_send = !self.disabled && !is_empty && self.marked_range.is_none();
         let display_text = if is_empty {
             self.placeholder.clone()
         } else {
@@ -333,16 +337,16 @@ impl Render for PromptInput {
                     .px_3()
                     .py_2()
                     .rounded(px(6.0))
-                    .bg(if self.disabled || is_empty {
-                        color(BG_PILL)
-                    } else {
+                    .bg(if can_send {
                         color(BTN_PRIMARY_BG)
+                    } else {
+                        color(BG_PILL)
                     })
                     .text_size(px(12.0))
-                    .text_color(if self.disabled || is_empty {
-                        color(TEXT_SUBTLE)
-                    } else {
+                    .text_color(if can_send {
                         color(BTN_PRIMARY_FG)
+                    } else {
+                        color(TEXT_SUBTLE)
                     })
                     .cursor_pointer()
                     .on_mouse_down(

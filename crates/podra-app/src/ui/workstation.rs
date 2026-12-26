@@ -417,6 +417,9 @@ impl PodraWorkstation {
                             cx.notify();
                         });
                         if ok.is_err() {
+                            let _ = rt
+                                .spawn(async move { agent_runtime.stop_session(&sid).await })
+                                .await;
                             break;
                         }
                     }
@@ -451,14 +454,31 @@ impl PodraWorkstation {
             let res = rt
                 .spawn(async move { agent_runtime.send_prompt(&sid, prompt).await })
                 .await;
-            if let Ok(Err(err)) = res {
-                let preserve_streaming = matches!(err, podra_core::PodraError::Protocol { .. });
-                let _ = this.update(cx, |view, cx| {
-                    view.store
-                        .push_send_error(&sid_for_err, err.to_string(), preserve_streaming);
-                    view.sync_prompt_input_disabled(cx);
-                    cx.notify();
-                });
+            match res {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    let preserve_streaming = matches!(err, podra_core::PodraError::Protocol { .. });
+                    let _ = this.update(cx, |view, cx| {
+                        view.store.push_send_error(
+                            &sid_for_err,
+                            err.to_string(),
+                            preserve_streaming,
+                        );
+                        view.sync_prompt_input_disabled(cx);
+                        cx.notify();
+                    });
+                }
+                Err(join_err) => {
+                    let _ = this.update(cx, |view, cx| {
+                        view.store.push_send_error(
+                            &sid_for_err,
+                            format!("prompt dispatch aborted: {join_err}"),
+                            false,
+                        );
+                        view.sync_prompt_input_disabled(cx);
+                        cx.notify();
+                    });
+                }
             }
         })
         .detach();

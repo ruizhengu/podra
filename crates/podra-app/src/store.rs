@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use podra_core::{
     AgentIdentity, DeviceId, DeviceKind, DeviceSnapshot, DeviceState, FleetEvent, FleetEventKind,
@@ -95,6 +95,7 @@ pub struct AppStore {
     pub status_banner: Option<String>,
     actions_by_agent: HashMap<String, Vec<ActionLogEntry>>,
     parked_by_device: HashMap<DeviceId, (usize, Option<String>)>,
+    stopping_correlation_keys: HashSet<String>,
 }
 
 impl AppStore {
@@ -388,6 +389,10 @@ impl AppStore {
 
     /// Removes a stopped in-app session and shifts active selection if needed.
     pub fn remove_in_app_session(&mut self, session_id: &AgentSessionId) {
+        if let Some(removed) = self.in_app_sessions.iter().find(|s| &s.id == session_id) {
+            self.stopping_correlation_keys
+                .insert(removed.correlation_key.clone());
+        }
         self.in_app_sessions.retain(|s| &s.id != session_id);
         if self.active_session.as_ref() == Some(session_id) {
             self.active_session = self.in_app_sessions.last().map(|s| s.id.clone());
@@ -404,16 +409,20 @@ impl AppStore {
     }
 
     /// Returns `Fleet` [`AgentRow`]s belonging to external MCP clients (not correlated with an
-    /// in-app session).
+    /// active or recently-stopped in-app session).
     #[must_use]
     pub fn external_agents(&self) -> Vec<&AgentRow> {
         self.agents
             .iter()
             .filter(|row| {
-                !self
+                let wt = row.agent.worktree.as_deref();
+                let owned_by_active = self
                     .in_app_sessions
                     .iter()
-                    .any(|s| row.agent.worktree.as_deref() == Some(s.correlation_key.as_str()))
+                    .any(|s| wt == Some(s.correlation_key.as_str()));
+                let owned_by_stopping =
+                    wt.is_some_and(|key| self.stopping_correlation_keys.contains(key));
+                !owned_by_active && !owned_by_stopping
             })
             .collect()
     }
@@ -544,6 +553,11 @@ impl AppStore {
         }
         rows.sort_by(|a, b| a.agent.name.cmp(&b.agent.name).then(a.key.cmp(&b.key)));
         self.agents = rows;
+        self.stopping_correlation_keys.retain(|key| {
+            self.agents
+                .iter()
+                .any(|row| row.agent.worktree.as_deref() == Some(key.as_str()))
+        });
     }
 }
 

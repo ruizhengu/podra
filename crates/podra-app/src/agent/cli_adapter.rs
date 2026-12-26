@@ -164,6 +164,9 @@ impl AgentRuntime for CliAgentRuntime {
     ) -> Result<(), PodraError> {
         let trimmed = prompt.trim().to_owned();
         if trimmed.is_empty() {
+            if let Some(session) = lock_unpoisoned(&self.sessions).get(session_id) {
+                let _ = session.tx.send(AgentSessionEvent::TurnFinished);
+            }
             return Ok(());
         }
 
@@ -193,12 +196,13 @@ impl AgentRuntime for CliAgentRuntime {
         let extra_env = session.mcp_wiring.extra_env.clone();
         let tx = session.tx.clone();
 
+        let skip_git_check = scratch_workspace || !workspace_dir.join(".git").exists();
         let args = build_turn_args(
             runtime,
             &trimmed,
             provider_sid.as_deref(),
             &extra_args,
-            scratch_workspace,
+            skip_git_check,
         );
         let sessions_ref = Arc::clone(&self.sessions);
         let sid_clone = session_id.clone();
@@ -243,6 +247,13 @@ impl AgentRuntime for CliAgentRuntime {
                 }
                 collected
             });
+            struct AbortOnDrop(tokio::task::AbortHandle);
+            impl Drop for AbortOnDrop {
+                fn drop(&mut self) {
+                    self.0.abort();
+                }
+            }
+            let _stderr_guard = AbortOnDrop(stderr_task.abort_handle());
 
             let mut tool_names: HashMap<String, String> = HashMap::new();
             if let Some(out_stream) = stdout {
@@ -444,7 +455,7 @@ fn build_turn_args(
     prompt: &str,
     provider_session_id: Option<&str>,
     extra_args: &[String],
-    scratch_workspace: bool,
+    skip_git_check: bool,
 ) -> Vec<String> {
     let mut args = Vec::new();
     match runtime {
@@ -471,16 +482,18 @@ fn build_turn_args(
             }
         }
         AgentRuntimeKind::Codex => {
-            args.push("exec".to_owned());
-            if scratch_workspace {
-                args.push("--skip-git-repo-check".to_owned());
-            }
+            // Global `-c` config overrides precede the `exec` subcommand.
             args.extend(extra_args.iter().cloned());
+            args.push("exec".to_owned());
             if let Some(sid) = provider_session_id {
                 args.push("resume".to_owned());
                 args.push(sid.to_owned());
             }
+            if skip_git_check {
+                args.push("--skip-git-repo-check".to_owned());
+            }
             args.push("--json".to_owned());
+            args.push("--".to_owned());
             args.push(prompt.to_owned());
         }
         AgentRuntimeKind::OpenCode => {
@@ -491,6 +504,7 @@ fn build_turn_args(
                 args.push("--session".to_owned());
                 args.push(sid.to_owned());
             }
+            args.push("--".to_owned());
             args.push(prompt.to_owned());
         }
     }
