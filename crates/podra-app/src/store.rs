@@ -1,11 +1,43 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use podra_core::{
     AgentIdentity, DeviceId, DeviceKind, DeviceSnapshot, DeviceState, FleetEvent, FleetEventKind,
     LeaseId,
 };
 
+use crate::agent::{AgentRuntimeKind, AgentSessionEvent, AgentSessionId, ToolActivityStatus};
+
 const MAX_ACTIONS_PER_AGENT: usize = 6;
+const MAX_CHAT_MESSAGES_PER_SESSION: usize = 40;
+
+/// Sender role for one message bubble inside an in-app agent card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatRole {
+    User,
+    Assistant,
+    Error,
+}
+
+/// One message entry in an in-app agent's native chat stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatMessage {
+    pub role: ChatRole,
+    pub text: String,
+}
+
+/// Live state of an in-app agent session launched from `podra-app`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InAppSession {
+    pub id: AgentSessionId,
+    /// Unique, immutable correlation key matching `Fleet`'s `AgentIdentity::worktree`.
+    pub correlation_key: String,
+    pub runtime: AgentRuntimeKind,
+    pub label: String,
+    pub workspace_label: String,
+    pub messages: Vec<ChatMessage>,
+    pub tool_activities: Vec<ActionLogEntry>,
+    pub is_streaming: bool,
+}
 
 /// Visual status of an agent row in the right-hand `AGENTS` stream rail.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,6 +85,8 @@ pub struct AgentRow {
 pub struct AppStore {
     pub devices: Vec<DeviceSnapshot>,
     pub agents: Vec<AgentRow>,
+    pub in_app_sessions: Vec<InAppSession>,
+    pub active_session: Option<AgentSessionId>,
     pub selected_device: Option<DeviceId>,
     pub daemon_connected: bool,
     pub available_ram_bytes: u64,
@@ -61,6 +95,7 @@ pub struct AppStore {
     pub status_banner: Option<String>,
     actions_by_agent: HashMap<String, Vec<ActionLogEntry>>,
     parked_by_device: HashMap<DeviceId, (usize, Option<String>)>,
+    stopping_correlation_keys: HashSet<String>,
 }
 
 impl AppStore {
@@ -205,6 +240,199 @@ impl AppStore {
         self.rebuild_agents();
     }
 
+    /// Registers a newly started in-app agent session and selects it as active.
+    pub fn register_in_app_session(
+        &mut self,
+        id: AgentSessionId,
+        correlation_key: String,
+        runtime: AgentRuntimeKind,
+        label: String,
+        workspace_label: String,
+    ) {
+        self.in_app_sessions.push(InAppSession {
+            id: id.clone(),
+            correlation_key,
+            runtime,
+            label,
+            workspace_label,
+            messages: Vec::new(),
+            tool_activities: Vec::new(),
+            is_streaming: false,
+        });
+        self.active_session = Some(id);
+    }
+
+    /// Returns whether the currently selected in-app session is actively streaming a turn.
+    #[must_use]
+    pub fn active_session_is_streaming(&self) -> bool {
+        self.active_session
+            .as_ref()
+            .and_then(|active| self.in_app_sessions.iter().find(|s| &s.id == active))
+            .is_some_and(|s| s.is_streaming)
+    }
+
+    /// Appends a send-failure error to an in-app session without falsely clearing `is_streaming`
+    /// when a concurrent turn is still in progress.
+    pub fn push_send_error(
+        &mut self,
+        session_id: &AgentSessionId,
+        message: String,
+        preserve_streaming: bool,
+    ) {
+        if let Some(session) = self
+            .in_app_sessions
+            .iter_mut()
+            .find(|s| &s.id == session_id)
+        {
+            push_bounded_message(
+                &mut session.messages,
+                ChatMessage {
+                    role: ChatRole::Error,
+                    text: message,
+                },
+            );
+            if !preserve_streaming {
+                session.is_streaming = false;
+            }
+        }
+    }
+
+    /// Appends a user prompt to an in-app session and marks it as streaming.
+    pub fn push_user_prompt(&mut self, session_id: &AgentSessionId, prompt: String) {
+        if let Some(session) = self
+            .in_app_sessions
+            .iter_mut()
+            .find(|s| &s.id == session_id)
+        {
+            push_bounded_message(
+                &mut session.messages,
+                ChatMessage {
+                    role: ChatRole::User,
+                    text: prompt,
+                },
+            );
+            session.is_streaming = true;
+        }
+    }
+
+    /// Applies one streaming [`AgentSessionEvent`] to the corresponding in-app session.
+    pub fn apply_agent_event(&mut self, session_id: &AgentSessionId, event: AgentSessionEvent) {
+        let Some(session) = self
+            .in_app_sessions
+            .iter_mut()
+            .find(|s| &s.id == session_id)
+        else {
+            return;
+        };
+        match event {
+            AgentSessionEvent::SessionReady { .. } => {}
+            AgentSessionEvent::AssistantDelta { text } => {
+                if let Some(last) = session.messages.last_mut()
+                    && last.role == ChatRole::Assistant
+                    && session.is_streaming
+                {
+                    last.text.push_str(&text);
+                } else {
+                    push_bounded_message(
+                        &mut session.messages,
+                        ChatMessage {
+                            role: ChatRole::Assistant,
+                            text,
+                        },
+                    );
+                }
+            }
+            AgentSessionEvent::ToolActivity { name, status } => {
+                let mapped = match status {
+                    ToolActivityStatus::Running => ActionEntryState::Running,
+                    ToolActivityStatus::Succeeded => ActionEntryState::Succeeded,
+                    ToolActivityStatus::Failed => ActionEntryState::Failed(None),
+                };
+                if matches!(
+                    mapped,
+                    ActionEntryState::Succeeded | ActionEntryState::Failed(_)
+                ) && let Some(last) = session
+                    .tool_activities
+                    .iter_mut()
+                    .rev()
+                    .find(|e| e.action == name && e.state == ActionEntryState::Running)
+                {
+                    last.state = mapped;
+                } else {
+                    session.tool_activities.push(ActionLogEntry {
+                        action: name,
+                        state: mapped,
+                    });
+                    if session.tool_activities.len() > MAX_ACTIONS_PER_AGENT {
+                        let excess = session.tool_activities.len() - MAX_ACTIONS_PER_AGENT;
+                        session.tool_activities.drain(0..excess);
+                    }
+                }
+            }
+            AgentSessionEvent::TurnFinished => {
+                session.is_streaming = false;
+            }
+            AgentSessionEvent::Error { message } => {
+                push_bounded_message(
+                    &mut session.messages,
+                    ChatMessage {
+                        role: ChatRole::Error,
+                        text: message,
+                    },
+                );
+            }
+            AgentSessionEvent::Exited { .. } => {
+                session.is_streaming = false;
+            }
+        }
+    }
+
+    /// Removes a stopped in-app session and shifts active selection if needed.
+    pub fn remove_in_app_session(&mut self, session_id: &AgentSessionId) {
+        if let Some(removed) = self.in_app_sessions.iter().find(|s| &s.id == session_id) {
+            self.stopping_correlation_keys
+                .insert(removed.correlation_key.clone());
+        }
+        self.in_app_sessions.retain(|s| &s.id != session_id);
+        if self.active_session.as_ref() == Some(session_id) {
+            self.active_session = self.in_app_sessions.last().map(|s| s.id.clone());
+        }
+    }
+
+    /// Finds the correlated `Fleet` [`AgentRow`] (lease, takeover state, MCP stream) for an in-app
+    /// session, matching on the session's unique `correlation_key`.
+    #[must_use]
+    pub fn fleet_row_for_session(&self, session: &InAppSession) -> Option<&AgentRow> {
+        self.agents
+            .iter()
+            .find(|row| row.agent.worktree.as_deref() == Some(session.correlation_key.as_str()))
+    }
+
+    /// Returns `Fleet` [`AgentRow`]s belonging to external MCP clients (not correlated with an
+    /// active or recently-stopped in-app session).
+    #[must_use]
+    pub fn external_agents(&self) -> Vec<&AgentRow> {
+        self.agents
+            .iter()
+            .filter(|row| {
+                let wt = row.agent.worktree.as_deref();
+                let owned_by_active = self
+                    .in_app_sessions
+                    .iter()
+                    .any(|s| wt == Some(s.correlation_key.as_str()));
+                let owned_by_stopping =
+                    wt.is_some_and(|key| self.stopping_correlation_keys.contains(key));
+                !owned_by_active && !owned_by_stopping
+            })
+            .collect()
+    }
+
+    /// Total number of visible agents in the `AGENTS` rail (in-app sessions + external MCP agents).
+    #[must_use]
+    pub fn total_agent_count(&self) -> usize {
+        self.in_app_sessions.len() + self.external_agents().len()
+    }
+
     /// Returns whether any managed device is currently in `HumanTakeover`.
     #[must_use]
     pub fn active_takeover_device(&self) -> Option<&DeviceId> {
@@ -325,6 +553,19 @@ impl AppStore {
         }
         rows.sort_by(|a, b| a.agent.name.cmp(&b.agent.name).then(a.key.cmp(&b.key)));
         self.agents = rows;
+        self.stopping_correlation_keys.retain(|key| {
+            self.agents
+                .iter()
+                .any(|row| row.agent.worktree.as_deref() == Some(key.as_str()))
+        });
+    }
+}
+
+fn push_bounded_message(messages: &mut Vec<ChatMessage>, msg: ChatMessage) {
+    messages.push(msg);
+    if messages.len() > MAX_CHAT_MESSAGES_PER_SESSION {
+        let excess = messages.len() - MAX_CHAT_MESSAGES_PER_SESSION;
+        messages.drain(0..excess);
     }
 }
 
