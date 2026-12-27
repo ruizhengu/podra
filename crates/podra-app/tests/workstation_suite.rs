@@ -938,6 +938,8 @@ fn rgba_frame_to_render_image_converts_valid_frames_and_rejects_malformed_buffer
         seq: 1,
         width: 2,
         height: 2,
+        native_width: 1080,
+        native_height: 2400,
         rgba: vec![
             255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
         ]
@@ -949,6 +951,8 @@ fn rgba_frame_to_render_image_converts_valid_frames_and_rejects_malformed_buffer
         seq: 2,
         width: 2,
         height: 2,
+        native_width: 2,
+        native_height: 2,
         rgba: vec![0u8; 8].into(),
     };
     assert!(rgba_frame_to_render_image(&wrong_len).is_none());
@@ -957,6 +961,8 @@ fn rgba_frame_to_render_image_converts_valid_frames_and_rejects_malformed_buffer
         seq: 3,
         width: 0,
         height: 2,
+        native_width: 0,
+        native_height: 2,
         rgba: Vec::new().into(),
     };
     assert!(rgba_frame_to_render_image(&zero_dim).is_none());
@@ -964,19 +970,53 @@ fn rgba_frame_to_render_image_converts_valid_frames_and_rejects_malformed_buffer
 
 #[test]
 fn normalize_screen_coordinates_maps_bounds_and_clamps_out_of_range() {
-    use podra_app::video::normalize_screen_point;
+    use podra_app::video::{ScreenRect, map_contained_screen_point};
 
+    let portrait_box = ScreenRect {
+        x: 0.0,
+        y: 0.0,
+        width: 200.0,
+        height: 400.0,
+    };
+
+    // Zero-size container returns None.
     assert_eq!(
-        normalize_screen_point(150.0, 250.0, 100.0, 200.0, 200.0, 400.0),
-        Some((0.25, 0.125))
-    );
-    assert_eq!(
-        normalize_screen_point(50.0, 900.0, 100.0, 200.0, 200.0, 400.0),
-        Some((0.0, 1.0))
-    );
-    assert_eq!(
-        normalize_screen_point(10.0, 10.0, 0.0, 0.0, 0.0, 400.0),
+        map_contained_screen_point(
+            10.0,
+            10.0,
+            ScreenRect {
+                x: 0.0,
+                y: 0.0,
+                width: 0.0,
+                height: 400.0,
+            },
+            (200, 400),
+            false
+        ),
         None
+    );
+
+    // ObjectFit::Contain: 200x100 landscape image inside 200x400 portrait container
+    // fits to 200x100 centered at y = 150..250.
+    assert_eq!(
+        map_contained_screen_point(100.0, 50.0, portrait_box, (200, 100), false),
+        None,
+        "pointer-down on top letterbox bar must be rejected"
+    );
+    assert_eq!(
+        map_contained_screen_point(100.0, 350.0, portrait_box, (200, 100), false),
+        None,
+        "pointer-down on bottom letterbox bar must be rejected"
+    );
+    assert_eq!(
+        map_contained_screen_point(100.0, 350.0, portrait_box, (200, 100), true),
+        Some((0.5, 1.0)),
+        "swipe release past bottom edge clamps cleanly to 1.0"
+    );
+    assert_eq!(
+        map_contained_screen_point(100.0, 200.0, portrait_box, (200, 100), false),
+        Some((0.5, 0.5)),
+        "center of fitted landscape image maps cleanly to (0.5, 0.5)"
     );
 }
 
@@ -989,10 +1029,12 @@ async fn scrcpy_frame_source_live_screencap_pump_decodes_png_and_cleans_up_on_de
     let tmp = tempfile::tempdir().expect("tempdir");
     let png_path = tmp.path().join("frame.png");
     let swipe_log = tmp.path().join("swipe.log");
+    let cap_log = tmp.path().join("cap.log");
     let fake_adb = tmp.path().join("adb");
 
-    // Generate a valid 4x8 PNG fixture using the workspace `image` crate.
-    let img_buf = image::RgbaImage::from_pixel(4, 8, image::Rgba([0x12, 0x34, 0x56, 0xFF]));
+    // Generate a 600x1200 PNG so Grid540p15 downscales preview to 270x540 while preserving
+    // native_width=600, native_height=1200 (#7).
+    let img_buf = image::RgbaImage::from_pixel(600, 1200, image::Rgba([0x12, 0x34, 0x56, 0xFF]));
     let mut png_bytes = Vec::new();
     img_buf
         .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
@@ -1002,6 +1044,7 @@ async fn scrcpy_frame_source_live_screencap_pump_decodes_png_and_cleans_up_on_de
     let script = format!(
         r#"#!/bin/sh
 if [ "$3" = "exec-out" ] && [ "$4" = "screencap" ]; then
+  echo "cap" >> "{}"
   cat "{}"
   exit 0
 fi
@@ -1011,6 +1054,7 @@ if [ "$3" = "shell" ] && [ "$4" = "input" ] && [ "$5" = "swipe" ]; then
 fi
 exit 0
 "#,
+        cap_log.display(),
         png_path.display(),
         swipe_log.display()
     );
@@ -1031,7 +1075,7 @@ exit 0
                 console_port: Some(5554),
                 grpc_port: None,
             },
-            QualityTier::Focus1080p60,
+            QualityTier::Grid540p15,
         )
         .await
         .expect("attach");
@@ -1047,12 +1091,14 @@ exit 0
             .expect("timed out waiting for live screencap frame")
             .expect("watch channel open");
     };
-    assert_eq!(frame.width, 4);
-    assert_eq!(frame.height, 8);
-    assert_eq!(frame.rgba.len(), 4 * 8 * 4);
+    assert_eq!(frame.width, 270);
+    assert_eq!(frame.height, 540);
+    assert_eq!(frame.native_width, 600);
+    assert_eq!(frame.native_height, 1200);
+    assert_eq!(frame.rgba.len(), 270 * 540 * 4);
     assert!(podra_app::video::rgba_frame_to_render_image(&frame).is_some());
 
-    // Verify InputEvent::Swipe dispatches `adb -s emulator-5554 shell input swipe ...`.
+    // Verify InputEvent::Swipe dispatches using native display dimensions.
     source
         .send_input(
             &handle.stream_id,
@@ -1062,17 +1108,30 @@ exit 0
                 x2_norm: 0.5,
                 y2_norm: 0.25,
                 duration_ms: 250,
-                screen_width: 1000,
-                screen_height: 2000,
+                screen_width: frame.native_width,
+                screen_height: frame.native_height,
             },
         )
         .await
         .expect("send swipe");
     let recorded = std::fs::read_to_string(&swipe_log).expect("read swipe log");
-    assert_eq!(recorded.trim(), "500 1500 500 500 250");
+    assert_eq!(recorded.trim(), "300 900 300 300 250");
 
-    // Detach cleanly stops the pump task.
+    // Detach cleanly stops the pump task (#9): capture count must stop growing after detach.
     source.detach(&handle.stream_id).await.expect("detach");
+    let count_after_detach = std::fs::read_to_string(&cap_log)
+        .unwrap_or_default()
+        .lines()
+        .count();
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    let count_later = std::fs::read_to_string(&cap_log)
+        .unwrap_or_default()
+        .lines()
+        .count();
+    assert_eq!(
+        count_after_detach, count_later,
+        "screencap pump must stop executing after detach"
+    );
     assert!(
         source
             .send_input(

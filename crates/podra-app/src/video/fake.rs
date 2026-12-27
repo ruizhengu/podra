@@ -49,6 +49,8 @@ impl FakeFrameSource {
             seq,
             width,
             height,
+            native_width: width,
+            native_height: height,
             rgba,
         }));
         Ok(seq)
@@ -87,6 +89,8 @@ impl FrameSource for FakeFrameSource {
             seq: 1,
             width,
             height,
+            native_width: width,
+            native_height: height,
             rgba: render_synthetic_phone_rgba(width, height, 1),
         }));
 

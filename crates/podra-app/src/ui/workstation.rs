@@ -28,8 +28,8 @@ use crate::ui::theme::{
     TEXT_MUTED, TEXT_PRIMARY, TEXT_SUBTLE, color,
 };
 use crate::video::{
-    FrameSource, InputEvent, QualityTier, StreamId, StreamTarget, normalize_screen_point,
-    rgba_frame_to_render_image,
+    FrameSource, InputEvent, QualityTier, ScreenRect, StreamId, StreamTarget,
+    map_contained_screen_point, rgba_frame_to_render_image,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +43,20 @@ pub(super) struct DeviceFrameState {
     pub image: Arc<RenderImage>,
     pub width: u32,
     pub height: u32,
+    pub native_width: u32,
+    pub native_height: u32,
+}
+
+enum StreamSlot {
+    Pending {
+        token: u64,
+        desired_quality: QualityTier,
+    },
+    Active {
+        stream_id: StreamId,
+        quality: QualityTier,
+        watcher_abort: tokio::task::AbortHandle,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,7 +87,8 @@ pub struct PodraWorkstation {
     pub(super) store: AppStore,
     socket_label: SharedString,
     custom_socket: Option<PathBuf>,
-    streams: HashMap<DeviceId, (StreamId, QualityTier)>,
+    streams: HashMap<DeviceId, StreamSlot>,
+    input_txs: HashMap<DeviceId, tokio::sync::mpsc::UnboundedSender<(StreamId, InputEvent)>>,
     pub(super) device_frames: HashMap<DeviceId, DeviceFrameState>,
     stale_images: Vec<Arc<RenderImage>>,
     pub(super) screen_bounds: Rc<RefCell<HashMap<DeviceId, Bounds<Pixels>>>>,
@@ -89,6 +104,7 @@ pub struct PodraWorkstation {
     pub(super) mcp_clients: Vec<McpClientStatus>,
     pub(super) prompt_input: Entity<PromptInput>,
     next_session_num: usize,
+    next_stream_token: u64,
 }
 
 /// Injected runtime seams and initial state for [`PodraWorkstation`].
@@ -125,6 +141,7 @@ impl PodraWorkstation {
             socket_label: deps.socket_label,
             custom_socket: deps.custom_socket,
             streams: HashMap::new(),
+            input_txs: HashMap::new(),
             device_frames: HashMap::new(),
             stale_images: Vec::new(),
             screen_bounds: Rc::new(RefCell::new(HashMap::new())),
@@ -140,6 +157,7 @@ impl PodraWorkstation {
             mcp_clients: Vec::new(),
             prompt_input,
             next_session_num: 1,
+            next_stream_token: 1,
         }
     }
 
@@ -168,52 +186,89 @@ impl PodraWorkstation {
         .detach();
     }
 
-    /// Reconciles active [`FrameSource`] streams with `self.store.devices` asynchronously so the
-    /// GPUI main thread never blocks on I/O: attaches new devices, detaches removed ones, and
-    /// switches quality tiers on Human Takeover focus changes.
+    /// Reconciles active [`FrameSource`] streams with visible `wall_devices()` asynchronously so
+    /// the GPUI main thread never blocks on I/O: skips Idle USB pills, prevents overlapping
+    /// attachments via a `Pending` slot, detaches removed/ineligible devices, and updates quality
+    /// tiers on Human Takeover focus changes.
     fn sync_streams(&mut self, cx: &mut Context<Self>) {
+        let wall_devices: Vec<podra_core::DeviceSnapshot> =
+            self.store.wall_devices().into_iter().cloned().collect();
         let active_ids: std::collections::HashSet<DeviceId> =
-            self.store.devices.iter().map(|d| d.id.clone()).collect();
+            wall_devices.iter().map(|d| d.id.clone()).collect();
 
-        // Detach streams for removed devices.
-        let stale: Vec<(DeviceId, StreamId)> = self
+        // Detach streams for removed or no-longer-visible devices (e.g., Idle USB pills).
+        let stale_ids: Vec<DeviceId> = self
             .streams
-            .iter()
-            .filter(|(id, _)| !active_ids.contains(*id))
-            .map(|(id, (sid, _))| (id.clone(), sid.clone()))
+            .keys()
+            .filter(|id| !active_ids.contains(*id))
+            .cloned()
             .collect();
-        for (dev_id, stream_id) in stale {
-            self.streams.remove(&dev_id);
+        for dev_id in stale_ids {
+            if let Some(StreamSlot::Active {
+                stream_id,
+                watcher_abort,
+                ..
+            }) = self.streams.remove(&dev_id)
+            {
+                watcher_abort.abort();
+                let frame_source = Arc::clone(&self.frame_source);
+                self.rt.spawn(async move {
+                    let _ = frame_source.detach(&stream_id).await;
+                });
+            }
+            self.input_txs.remove(&dev_id);
             if let Some(old) = self.device_frames.remove(&dev_id) {
                 self.stale_images.push(old.image);
             }
             self.screen_bounds.borrow_mut().remove(&dev_id);
             self.dark_mode_state.remove(&dev_id);
-            let frame_source = Arc::clone(&self.frame_source);
-            self.rt.spawn(async move {
-                let _ = frame_source.detach(&stream_id).await;
-            });
         }
 
-        // Attach streams for newly added devices and update quality tiers on takeover.
-        for dev in &self.store.devices {
+        // Attach streams for newly visible wall devices and update quality tiers on takeover.
+        for dev in &wall_devices {
             let desired_quality = if matches!(dev.state, DeviceState::HumanTakeover { .. }) {
                 QualityTier::Focus1080p60
             } else {
                 QualityTier::Grid540p15
             };
 
-            if let Some((stream_id, current_quality)) = self.streams.get_mut(&dev.id) {
-                if *current_quality != desired_quality {
-                    *current_quality = desired_quality;
-                    let sid = stream_id.clone();
-                    let frame_source = Arc::clone(&self.frame_source);
-                    self.rt.spawn(async move {
-                        let _ = frame_source.set_quality(&sid, desired_quality).await;
-                    });
+            match self.streams.get_mut(&dev.id) {
+                Some(StreamSlot::Pending {
+                    desired_quality: pending_q,
+                    ..
+                }) => {
+                    *pending_q = desired_quality;
+                    continue;
                 }
-                continue;
+                Some(StreamSlot::Active {
+                    stream_id,
+                    quality: current_quality,
+                    ..
+                }) => {
+                    if *current_quality != desired_quality {
+                        *current_quality = desired_quality;
+                        let sid = stream_id.clone();
+                        let frame_source = Arc::clone(&self.frame_source);
+                        self.rt.spawn(async move {
+                            let _ = frame_source.set_quality(&sid, desired_quality).await;
+                        });
+                    }
+                    continue;
+                }
+                None => {}
             }
+
+            // Reserve slot with a unique generation token so remove + re-add before attach
+            // resolves can never let a stale attach commit into the new slot.
+            let pending_token = self.next_stream_token;
+            self.next_stream_token = self.next_stream_token.wrapping_add(1);
+            self.streams.insert(
+                dev.id.clone(),
+                StreamSlot::Pending {
+                    token: pending_token,
+                    desired_quality,
+                },
+            );
 
             let target = StreamTarget::from_snapshot(dev);
             let dev_id = dev.id.clone();
@@ -229,71 +284,148 @@ impl PodraWorkstation {
                     })
                     .await;
                 let Ok(Ok(handle)) = res else {
+                    let _ = this.update(cx, |view, _| {
+                        if matches!(
+                            view.streams.get(&dev_id),
+                            Some(StreamSlot::Pending { token, .. }) if *token == pending_token
+                        ) {
+                            view.streams.remove(&dev_id);
+                        }
+                    });
                     return;
                 };
+
                 let stream_id = handle.stream_id.clone();
-                let mut rx = handle.frames;
-                let registered = this.update(cx, |view, _cx| {
-                    view.streams
-                        .insert(dev_id.clone(), (stream_id.clone(), desired_quality));
+                let mut watch_rx = handle.frames;
+                // Single-slot latest-frame watch mailbox preserves backpressure even when the
+                // GPUI window is minimized or occluded.
+                let (frame_tx, mut frame_rx) =
+                    tokio::sync::watch::channel::<Option<DeviceFrameState>>(None);
+
+                // Single Tokio bridge task owns `watch_rx` so aborting it on Drop or detach
+                // immediately releases the receiver even while blocked on `changed().await`.
+                let bridge_rt = rt.clone();
+                let bridge_handle = rt.spawn(async move {
+                    let mut next_frame = watch_rx.borrow().clone();
+                    loop {
+                        if let Some(frame) = next_frame.take() {
+                            let width = frame.width;
+                            let height = frame.height;
+                            let native_width = frame.native_width;
+                            let native_height = frame.native_height;
+                            let converted = bridge_rt
+                                .spawn_blocking(move || rgba_frame_to_render_image(&frame))
+                                .await
+                                .ok()
+                                .flatten();
+                            if let Some(image) = converted
+                                && frame_tx
+                                    .send(Some(DeviceFrameState {
+                                        image,
+                                        width,
+                                        height,
+                                        native_width,
+                                        native_height,
+                                    }))
+                                    .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        if watch_rx.changed().await.is_err() {
+                            break;
+                        }
+                        next_frame = watch_rx.borrow().clone();
+                    }
                 });
-                if registered.is_err() {
+                let watcher_abort = bridge_handle.abort_handle();
+
+                // Commit only if this device still holds the matching `Pending` token.
+                let mut post_attach_quality = None;
+                let committed = this.update(cx, |view, _| match view.streams.get(&dev_id) {
+                    Some(StreamSlot::Pending {
+                        token,
+                        desired_quality: latest_q,
+                    }) if *token == pending_token => {
+                        if *latest_q != desired_quality {
+                            post_attach_quality = Some(*latest_q);
+                        }
+                        view.streams.insert(
+                            dev_id.clone(),
+                            StreamSlot::Active {
+                                stream_id: stream_id.clone(),
+                                quality: *latest_q,
+                                watcher_abort: watcher_abort.clone(),
+                            },
+                        );
+                        true
+                    }
+                    _ => false,
+                });
+                if !matches!(committed, Ok(true)) {
+                    watcher_abort.abort();
                     let _ = rt
                         .spawn(async move { frame_source.detach(&stream_id).await })
                         .await;
                     return;
                 }
+                if let Some(latest_q) = post_attach_quality {
+                    let sid = stream_id.clone();
+                    let fs = Arc::clone(&frame_source);
+                    rt.spawn(async move {
+                        let _ = fs.set_quality(&sid, latest_q).await;
+                    });
+                }
 
-                // Publish initial frame if already populated, then watch for subsequent frames.
-                let mut initial = rx.borrow().clone();
+                // Pump latest converted RenderImage onto the GPUI thread, verifying ownership.
+                let mut pending_frame = frame_rx.borrow_and_update().clone();
                 loop {
-                    if let Some(frame) = initial.take() {
-                        let width = frame.width;
-                        let height = frame.height;
-                        let converted = rt
-                            .spawn_blocking(move || rgba_frame_to_render_image(&frame))
-                            .await
-                            .ok()
-                            .flatten();
-                        if let Some(image) = converted {
-                            let ok = this.update(cx, |view, cx| {
-                                if let Some(prev) = view.device_frames.insert(
-                                    dev_id.clone(),
-                                    DeviceFrameState {
-                                        image,
-                                        width,
-                                        height,
-                                    },
-                                ) {
-                                    view.stale_images.push(prev.image);
-                                }
-                                cx.notify();
-                            });
-                            if ok.is_err() {
-                                let _ = rt
-                                    .spawn(async move { frame_source.detach(&stream_id).await })
-                                    .await;
-                                break;
+                    if let Some(frame_state) = pending_frame.take() {
+                        let updated = this.update(cx, |view, cx| {
+                            let still_owner = matches!(
+                                view.streams.get(&dev_id),
+                                Some(StreamSlot::Active {
+                                    stream_id: active_sid,
+                                    ..
+                                }) if active_sid == &stream_id
+                            );
+                            if !still_owner {
+                                view.stale_images.push(frame_state.image);
+                                return false;
                             }
+                            if let Some(prev) =
+                                view.device_frames.insert(dev_id.clone(), frame_state)
+                            {
+                                view.stale_images.push(prev.image);
+                            }
+                            cx.notify();
+                            true
+                        });
+                        if !matches!(updated, Ok(true)) {
+                            watcher_abort.abort();
+                            let _ = rt
+                                .spawn(async move { frame_source.detach(&stream_id).await })
+                                .await;
+                            break;
                         }
                     }
 
                     let next = rt
                         .spawn(async move {
-                            let changed = rx.changed().await;
+                            let changed = frame_rx.changed().await;
                             let latest = if changed.is_ok() {
-                                rx.borrow().clone()
+                                frame_rx.borrow_and_update().clone()
                             } else {
                                 None
                             };
-                            (rx, changed.is_ok(), latest)
+                            (frame_rx, changed.is_ok(), latest)
                         })
                         .await;
                     let Ok((returned_rx, true, latest)) = next else {
                         break;
                     };
-                    rx = returned_rx;
-                    initial = latest;
+                    frame_rx = returned_rx;
+                    pending_frame = latest;
                 }
             })
             .detach();
@@ -307,18 +439,34 @@ impl PodraWorkstation {
         }
         let rt = self.rt.clone();
         cx.spawn(async move |this, cx| {
-            let report = rt
-                .spawn_blocking(|| SdkBootstrap::with_reqwest().doctor())
+            let result = rt
+                .spawn_blocking(|| {
+                    let report = SdkBootstrap::with_reqwest().doctor();
+                    let spec = SdkSpec::default();
+                    let binaries_ok =
+                        report.adb_binary.is_some() && report.emulator_binary.is_some();
+                    let avd_and_image_ok = has_podra_avd_and_system_image(
+                        report.effective_sdk_root.as_deref(),
+                        &spec,
+                    );
+                    (report, spec, binaries_ok, avd_and_image_ok)
+                })
                 .await;
-            if let Ok(report) = report {
-                let next_state = if report.adb_binary.is_some() && report.emulator_binary.is_some()
-                {
+            if let Ok((report, spec, binaries_ok, avd_and_image_ok)) = result {
+                let next_state = if binaries_ok && avd_and_image_ok {
                     SdkSetupState::Ready
                 } else {
-                    let summary = if report.issues.is_empty() {
-                        "No Android SDK (adb + emulator) detected on this machine.".to_owned()
+                    let summary = if !binaries_ok {
+                        if report.issues.is_empty() {
+                            "No Android SDK (adb + emulator) detected on this machine.".to_owned()
+                        } else {
+                            report.issues.join(" · ")
+                        }
                     } else {
-                        report.issues.join(" · ")
+                        format!(
+                            "Android SDK binaries found, but Podra AVD `{}` or API {} system image is not installed yet.",
+                            spec.avd_name, spec.api_level
+                        )
                     };
                     SdkSetupState::Missing { summary }
                 };
@@ -839,7 +987,29 @@ impl PodraWorkstation {
     fn device_screen_dimensions(&self, device_id: &DeviceId) -> (u32, u32) {
         self.device_frames
             .get(device_id)
-            .map_or((1080, 2400), |f| (f.width, f.height))
+            .map_or((1080, 2400), |f| (f.native_width, f.native_height))
+    }
+
+    fn map_pointer_to_device(
+        &self,
+        device_id: &DeviceId,
+        pos: Point<Pixels>,
+        clamp_outside: bool,
+    ) -> Option<(f32, f32)> {
+        let bounds = self.screen_bounds.borrow().get(device_id).copied()?;
+        let frame = self.device_frames.get(device_id)?;
+        map_contained_screen_point(
+            f32::from(pos.x),
+            f32::from(pos.y),
+            ScreenRect {
+                x: f32::from(bounds.origin.x),
+                y: f32::from(bounds.origin.y),
+                width: f32::from(bounds.size.width),
+                height: f32::from(bounds.size.height),
+            },
+            (frame.width, frame.height),
+            clamp_outside,
+        )
     }
 
     pub(super) fn on_device_mouse_down(
@@ -852,15 +1022,7 @@ impl PodraWorkstation {
         self.store.selected_device = Some(device_id.clone());
         self.device_focus.focus(window, cx);
         if self.can_direct_input(&device_id)
-            && let Some(bounds) = self.screen_bounds.borrow().get(&device_id).copied()
-            && let Some((x_norm, y_norm)) = normalize_screen_point(
-                f32::from(pos.x),
-                f32::from(pos.y),
-                f32::from(bounds.origin.x),
-                f32::from(bounds.origin.y),
-                f32::from(bounds.size.width),
-                f32::from(bounds.size.height),
-            )
+            && let Some((x_norm, y_norm)) = self.map_pointer_to_device(&device_id, pos, false)
         {
             self.active_drag = Some(ActiveDrag {
                 device_id,
@@ -886,17 +1048,7 @@ impl PodraWorkstation {
         if drag.device_id != device_id || !self.can_direct_input(&device_id) {
             return;
         }
-        let Some(bounds) = self.screen_bounds.borrow().get(&device_id).copied() else {
-            return;
-        };
-        let Some((x2_norm, y2_norm)) = normalize_screen_point(
-            f32::from(pos.x),
-            f32::from(pos.y),
-            f32::from(bounds.origin.x),
-            f32::from(bounds.origin.y),
-            f32::from(bounds.size.width),
-            f32::from(bounds.size.height),
-        ) else {
+        let Some((x2_norm, y2_norm)) = self.map_pointer_to_device(&device_id, pos, true) else {
             return;
         };
         let (screen_width, screen_height) = self.device_screen_dimensions(&device_id);
@@ -973,14 +1125,22 @@ impl PodraWorkstation {
         }
     }
 
-    fn dispatch_device_input(&self, device_id: &DeviceId, event: InputEvent) {
-        if let Some((stream_id, _)) = self.streams.get(device_id) {
-            let stream_id = stream_id.clone();
+    fn dispatch_device_input(&mut self, device_id: &DeviceId, event: InputEvent) {
+        let Some(StreamSlot::Active { stream_id, .. }) = self.streams.get(device_id) else {
+            return;
+        };
+        let stream_id = stream_id.clone();
+        let tx = self.input_txs.entry(device_id.clone()).or_insert_with(|| {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(StreamId, InputEvent)>();
             let frame_source = Arc::clone(&self.frame_source);
             self.rt.spawn(async move {
-                let _ = frame_source.send_input(&stream_id, event).await;
+                while let Some((sid, ev)) = rx.recv().await {
+                    let _ = frame_source.send_input(&sid, ev).await;
+                }
             });
-        }
+            tx
+        });
+        let _ = tx.send((stream_id, event));
     }
 
     fn render_titlebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1048,6 +1208,49 @@ impl PodraWorkstation {
                     ),
             )
     }
+}
+
+impl Drop for PodraWorkstation {
+    fn drop(&mut self) {
+        self.input_txs.clear();
+        for (_, slot) in self.streams.drain() {
+            if let StreamSlot::Active {
+                stream_id,
+                watcher_abort,
+                ..
+            } = slot
+            {
+                watcher_abort.abort();
+                let frame_source = Arc::clone(&self.frame_source);
+                self.rt.spawn(async move {
+                    let _ = frame_source.detach(&stream_id).await;
+                });
+            }
+        }
+    }
+}
+
+fn has_podra_avd_and_system_image(sdk_root: Option<&std::path::Path>, spec: &SdkSpec) -> bool {
+    let Some(root) = sdk_root else {
+        return false;
+    };
+    let sys_img_dir = root
+        .join("system-images")
+        .join(format!("android-{}", spec.api_level))
+        .join(&spec.tag)
+        .join(&spec.abi);
+    let has_sys_img = std::fs::read_dir(&sys_img_dir)
+        .ok()
+        .is_some_and(|mut entries| entries.next().is_some());
+    if !has_sys_img {
+        return false;
+    }
+    let avd_ini = dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".podra")
+        .join("avd")
+        .join(format!("{}.ini", spec.avd_name));
+    avd_ini.is_file()
 }
 
 fn format_bootstrap_progress(progress: &BootstrapProgress) -> String {

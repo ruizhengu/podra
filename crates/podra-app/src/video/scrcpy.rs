@@ -20,6 +20,7 @@ use crate::video::{
 const QUALITY_GRID: u8 = 0;
 const QUALITY_FOCUS: u8 = 1;
 const SCREENCAP_TIMEOUT: Duration = Duration::from_secs(4);
+const INPUT_TIMEOUT: Duration = Duration::from_secs(3);
 const GRID_POLL_INTERVAL: Duration = Duration::from_millis(700);
 const FOCUS_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const ERROR_BACKOFF_INTERVAL: Duration = Duration::from_millis(1000);
@@ -114,7 +115,8 @@ fn resolve_adb_binary(configured: &Path) -> PathBuf {
 
 fn decode_png_frame(png_bytes: &[u8], max_size: u32, seq: u64) -> Option<VideoFrame> {
     let img = image::load_from_memory_with_format(png_bytes, ImageFormat::Png).ok()?;
-    let scaled = if img.width() > max_size || img.height() > max_size {
+    let (native_width, native_height) = (img.width(), img.height());
+    let scaled = if native_width > max_size || native_height > max_size {
         img.resize(max_size, max_size, FilterType::Triangle)
     } else {
         img
@@ -125,6 +127,8 @@ fn decode_png_frame(png_bytes: &[u8], max_size: u32, seq: u64) -> Option<VideoFr
         seq,
         width,
         height,
+        native_width,
+        native_height,
         rgba: rgba_img.into_raw().into(),
     })
 }
@@ -501,14 +505,20 @@ impl FrameSource for ScrcpyFrameSource {
 
         if let Some(args) = adb_args {
             let adb_bin = resolve_adb_binary(&self.config.adb_bin);
-            let out = Command::new(&adb_bin)
-                .args(&args)
-                .kill_on_drop(true)
-                .output()
-                .await
-                .map_err(|err| PodraError::Transport {
-                    message: format!("failed to run adb input command: {err}"),
-                })?;
+            let out = tokio::time::timeout(
+                INPUT_TIMEOUT,
+                Command::new(&adb_bin)
+                    .args(&args)
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await
+            .map_err(|_| PodraError::Transport {
+                message: "adb input command timed out".to_owned(),
+            })?
+            .map_err(|err| PodraError::Transport {
+                message: format!("failed to run adb input command: {err}"),
+            })?;
             if !out.status.success() {
                 let stderr = String::from_utf8_lossy(&out.stderr);
                 return Err(PodraError::Transport {

@@ -103,8 +103,14 @@ impl QualityTier {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VideoFrame {
     pub seq: u64,
+    /// Preview bitmap width in pixels (may be downscaled from the physical display).
     pub width: u32,
+    /// Preview bitmap height in pixels (may be downscaled from the physical display).
     pub height: u32,
+    /// Native Android display width in physical pixels (used for ADB/scrcpy input scaling).
+    pub native_width: u32,
+    /// Native Android display height in physical pixels (used for ADB/scrcpy input scaling).
+    pub native_height: u32,
     /// Tightly packed RGBA8 pixel data (`width * height * 4` bytes).
     pub rgba: Arc<[u8]>,
 }
@@ -175,23 +181,50 @@ pub fn rgba_frame_to_render_image(frame: &VideoFrame) -> Option<Arc<RenderImage>
     Some(Arc::new(RenderImage::new(smallvec![ImageFrame::new(buf)])))
 }
 
-/// Maps a window-space pointer position into clamped `[0.0, 1.0]` normalized coordinates inside a
-/// screen rectangle. Returns `None` if `width <= 0.0` or `height <= 0.0`.
+/// Window-space rectangle describing a device screen container.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScreenRect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// Maps a window-space pointer position against the `ObjectFit::Contain` fitted image rectangle
+/// inside `container`.
+///
+/// When `clamp_outside` is `false` (used on pointer down), points outside the fitted image rect
+/// (e.g., letterbox/pillarbox bars) return `None`. When `clamp_outside` is `true` (used on swipe
+/// release), points are clamped to `[0.0, 1.0]` so edge-reaching drags are not silently dropped.
 #[must_use]
-pub fn normalize_screen_point(
+pub fn map_contained_screen_point(
     x: f32,
     y: f32,
-    origin_x: f32,
-    origin_y: f32,
-    width: f32,
-    height: f32,
+    container: ScreenRect,
+    image_size: (u32, u32),
+    clamp_outside: bool,
 ) -> Option<(f32, f32)> {
-    if width <= 0.0 || height <= 0.0 {
+    let (image_w, image_h) = image_size;
+    if container.width <= 0.0 || container.height <= 0.0 || image_w == 0 || image_h == 0 {
         return None;
     }
-    let nx = ((x - origin_x) / width).clamp(0.0, 1.0);
-    let ny = ((y - origin_y) / height).clamp(0.0, 1.0);
-    Some((nx, ny))
+    let img_aspect = image_w as f32 / image_h as f32;
+    let box_aspect = container.width / container.height;
+    let (fit_w, fit_h) = if img_aspect > box_aspect {
+        (container.width, container.width / img_aspect)
+    } else {
+        (container.height * img_aspect, container.height)
+    };
+    let fit_x = container.x + (container.width - fit_w) * 0.5;
+    let fit_y = container.y + (container.height - fit_h) * 0.5;
+
+    if !clamp_outside && (x < fit_x || x > fit_x + fit_w || y < fit_y || y > fit_y + fit_h) {
+        return None;
+    }
+    Some((
+        ((x - fit_x) / fit_w).clamp(0.0, 1.0),
+        ((y - fit_y) / fit_h).clamp(0.0, 1.0),
+    ))
 }
 
 /// Active live frame subscription backed by a single-slot latest-frame mailbox (`watch`).
