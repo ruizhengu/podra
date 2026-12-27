@@ -561,6 +561,27 @@ impl DeviceBackend for FakeDeviceBackend {
             DeviceOp::UiTree => DeviceOpResult::UiTree {
                 xml: "<hierarchy rotation=\"0\"/>".to_owned(),
             },
+            DeviceOp::Tap { x, y } => DeviceOpResult::Ok {
+                message: format!("tapped ({x}, {y})"),
+            },
+            DeviceOp::Swipe {
+                x1,
+                y1,
+                x2,
+                y2,
+                duration_ms,
+            } => DeviceOpResult::Ok {
+                message: format!(
+                    "swiped ({x1}, {y1}) -> ({x2}, {y2}) in {}ms",
+                    duration_ms.unwrap_or(300)
+                ),
+            },
+            DeviceOp::InputText { text } => DeviceOpResult::Ok {
+                message: format!("typed {} character(s)", text.chars().count()),
+            },
+            DeviceOp::PressKey { keycode } => DeviceOpResult::Ok {
+                message: format!("pressed key {keycode}"),
+            },
         };
         Ok(result)
     }

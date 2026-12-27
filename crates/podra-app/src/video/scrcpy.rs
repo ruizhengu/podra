@@ -164,7 +164,7 @@ fn decode_png_frame(png_bytes: &[u8], max_size: u32, seq: u64) -> Option<VideoFr
         native_width,
         native_height,
         format: PixelFormat::Rgba8,
-        rgba: rgba_img.into_raw().into(),
+        rgba: Arc::new(rgba_img.into_raw()),
     })
 }
 
@@ -918,7 +918,7 @@ async fn run_connected_scrcpy_sockets(
                             native_width: native_w,
                             native_height: native_h,
                             format: PixelFormat::Bgra8,
-                            rgba: decoded.bgra.into(),
+                            rgba: Arc::new(decoded.bgra),
                         }));
                     }
                     Ok(None) => {}

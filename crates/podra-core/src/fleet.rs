@@ -957,6 +957,37 @@ impl<B: DeviceBackend + 'static> Fleet<B> {
         })
     }
 
+    /// Spawns a background task that periodically invokes [`Self::refresh_devices`] so newly
+    /// attached or detached physical USB devices and externally started emulators appear live.
+    pub fn spawn_device_poller(
+        self: &Arc<Self>,
+        interval: Duration,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> tokio::task::JoinHandle<()> {
+        let fleet = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Skip the immediate initial tick because startup discovery runs before polling.
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        if let Err(err) = fleet.refresh_devices().await {
+                            tracing::debug!(error = %err, "periodic device discovery tick failed");
+                        }
+                    }
+                }
+            }
+        })
+    }
+
     async fn spawn_managed_clone(
         &self,
         spec: DeviceSpec,

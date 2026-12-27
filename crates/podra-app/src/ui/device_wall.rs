@@ -308,6 +308,12 @@ impl PodraWorkstation {
         let bounds_device_id = dev.id.clone();
         let bounds_store = self.screen_bounds.clone();
         let dark_device_id = dev.id.clone();
+        let gps_device_id = dev.id.clone();
+        let logcat_device_id = dev.id.clone();
+        let is_gps_open = self.gps_popover_device.as_ref() == Some(&dev.id);
+        let is_logcat_open = self.logcat.open_device.as_ref() == Some(&dev.id);
+        let gps_popover = is_gps_open.then(|| self.render_gps_popover(&dev.id, cx));
+        let logcat_drawer = is_logcat_open.then(|| self.render_logcat_drawer(&dev.id, cx));
         let snap_device_id = dev.id.clone();
         let stop_device_id = dev.id.clone();
         let can_stop_idle =
@@ -498,16 +504,40 @@ impl PodraWorkstation {
                             div()
                                 .px_2()
                                 .py(px(2.0))
+                                .rounded(px(4.0))
                                 .text_size(px(11.0))
-                                .text_color(color(TEXT_MUTED))
+                                .text_color(if is_gps_open {
+                                    color(TEXT_PRIMARY)
+                                } else {
+                                    color(TEXT_MUTED)
+                                })
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |view, _, _, cx| {
+                                        view.on_toggle_gps_popover(gps_device_id.clone(), cx);
+                                    }),
+                                )
                                 .child("GPS"),
                         )
                         .child(
                             div()
                                 .px_2()
                                 .py(px(2.0))
+                                .rounded(px(4.0))
                                 .text_size(px(11.0))
-                                .text_color(color(TEXT_MUTED))
+                                .text_color(if is_logcat_open {
+                                    color(TEXT_PRIMARY)
+                                } else {
+                                    color(TEXT_MUTED)
+                                })
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |view, _, _, cx| {
+                                        view.on_toggle_logcat_drawer(logcat_device_id.clone(), cx);
+                                    }),
+                                )
                                 .child("Logcat"),
                         )
                         .child(
@@ -546,5 +576,182 @@ impl PodraWorkstation {
                         }),
                 )
             })
+            .when_some(gps_popover, |this, popover| this.child(popover))
+            .when_some(logcat_drawer, |this, drawer| this.child(drawer))
+    }
+
+    fn render_gps_popover(
+        &self,
+        device_id: &podra_core::DeviceId,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        const GPS_PRESETS: [(&str, f64, f64); 4] = [
+            ("San Francisco", 37.7749, -122.4194),
+            ("New York", 40.7128, -74.0060),
+            ("Tokyo", 35.6762, 139.6503),
+            ("London", 51.5074, -0.1278),
+        ];
+
+        let preset_buttons: Vec<AnyElement> = GPS_PRESETS
+            .into_iter()
+            .map(|(label, lat, lon)| {
+                let id = device_id.clone();
+                div()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(4.0))
+                    .bg(color(BG_PILL))
+                    .border_1()
+                    .border_color(color(BORDER_HAIRLINE))
+                    .text_size(px(11.0))
+                    .text_color(color(TEXT_PRIMARY))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |view, _, _, cx| {
+                            view.on_set_gps_preset(id.clone(), label, lat, lon, cx);
+                        }),
+                    )
+                    .child(label)
+                    .into_any_element()
+            })
+            .collect();
+
+        div()
+            .mt_1()
+            .w(px(268.0))
+            .p_2()
+            .rounded(px(8.0))
+            .bg(color(BG_CHROME))
+            .border_1()
+            .border_color(color(BORDER_HAIRLINE))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(color(TEXT_SUBTLE))
+                    .child("GPS Presets"),
+            )
+            .child(div().flex().flex_wrap().gap_1().children(preset_buttons))
+            .into_any_element()
+    }
+
+    fn render_logcat_drawer(
+        &self,
+        device_id: &podra_core::DeviceId,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let refresh_id = device_id.clone();
+        let clear_id = device_id.clone();
+        let loading = self.logcat.loading.get(device_id).copied().unwrap_or(false);
+        let entries = self.logcat.entries.get(device_id);
+
+        let lines: Vec<AnyElement> = if loading {
+            vec![
+                div()
+                    .text_size(px(11.0))
+                    .text_color(color(TEXT_SUBTLE))
+                    .child("Loading logcat errors…")
+                    .into_any_element(),
+            ]
+        } else if let Some(list) = entries.filter(|v| !v.is_empty()) {
+            list.iter()
+                .map(|line| {
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(color(TEXT_MUTED))
+                        .child(line.clone())
+                        .into_any_element()
+                })
+                .collect()
+        } else {
+            vec![
+                div()
+                    .text_size(px(11.0))
+                    .text_color(color(TEXT_SUBTLE))
+                    .child("No error or crash lines reported.")
+                    .into_any_element(),
+            ]
+        };
+
+        div()
+            .mt_1()
+            .w(px(300.0))
+            .p_2()
+            .rounded(px(8.0))
+            .bg(color(BG_CHROME))
+            .border_1()
+            .border_color(color(BORDER_HAIRLINE))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(color(TEXT_PRIMARY))
+                            .child("Logcat Errors"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .bg(color(BG_PILL))
+                                    .text_size(px(10.0))
+                                    .text_color(color(TEXT_MUTED))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |view, _, _, cx| {
+                                            view.on_refresh_logcat(refresh_id.clone(), cx);
+                                        }),
+                                    )
+                                    .child("Refresh"),
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .bg(color(BG_PILL))
+                                    .text_size(px(10.0))
+                                    .text_color(color(TEXT_MUTED))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |view, _, _, cx| {
+                                            view.on_clear_logcat(clear_id.clone(), cx);
+                                        }),
+                                    )
+                                    .child("Clear"),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .id(gpui::SharedString::from(format!(
+                        "logcat-scroll-{}",
+                        device_id.as_str()
+                    )))
+                    .h(px(180.0))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .children(lines),
+            )
+            .into_any_element()
     }
 }

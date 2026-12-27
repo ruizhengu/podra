@@ -444,6 +444,24 @@ pub enum DeviceOp {
     },
     Screenshot,
     UiTree,
+    Tap {
+        x: u32,
+        y: u32,
+    },
+    Swipe {
+        x1: u32,
+        y1: u32,
+        x2: u32,
+        y2: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u32>,
+    },
+    InputText {
+        text: String,
+    },
+    PressKey {
+        keycode: String,
+    },
 }
 
 impl DeviceOp {
@@ -457,6 +475,10 @@ impl DeviceOp {
             Self::LogsErrors { .. } => "logs_errors",
             Self::Screenshot => "screenshot",
             Self::UiTree => "ui_tree",
+            Self::Tap { .. } => "tap",
+            Self::Swipe { .. } => "swipe",
+            Self::InputText { .. } => "input_text",
+            Self::PressKey { .. } => "press_key",
         }
     }
 }

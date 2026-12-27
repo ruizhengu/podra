@@ -959,9 +959,9 @@ fn rgba_frame_to_render_image_converts_valid_frames_and_rejects_malformed_buffer
         ]
         .into(),
     };
-    assert!(rgba_frame_to_render_image(&valid).is_some());
+    assert!(rgba_frame_to_render_image(valid).is_some());
 
-    // Zero-swizzle BGRA8 fast path (Apple VideoToolbox output).
+    // Zero-swizzle, zero-copy BGRA8 fast path (Apple VideoToolbox output).
     let valid_bgra = VideoFrame {
         seq: 10,
         width: 2,
@@ -971,7 +971,7 @@ fn rgba_frame_to_render_image_converts_valid_frames_and_rejects_malformed_buffer
         format: PixelFormat::Bgra8,
         rgba: vec![0x10u8; 16].into(),
     };
-    assert!(rgba_frame_to_render_image(&valid_bgra).is_some());
+    assert!(rgba_frame_to_render_image(valid_bgra).is_some());
 
     let wrong_len = VideoFrame {
         seq: 2,
@@ -982,7 +982,7 @@ fn rgba_frame_to_render_image_converts_valid_frames_and_rejects_malformed_buffer
         format: PixelFormat::Rgba8,
         rgba: vec![0u8; 8].into(),
     };
-    assert!(rgba_frame_to_render_image(&wrong_len).is_none());
+    assert!(rgba_frame_to_render_image(wrong_len).is_none());
 
     let zero_dim = VideoFrame {
         seq: 3,
@@ -993,7 +993,7 @@ fn rgba_frame_to_render_image_converts_valid_frames_and_rejects_malformed_buffer
         format: PixelFormat::Rgba8,
         rgba: Vec::new().into(),
     };
-    assert!(rgba_frame_to_render_image(&zero_dim).is_none());
+    assert!(rgba_frame_to_render_image(zero_dim).is_none());
 }
 
 #[test]
@@ -1124,7 +1124,7 @@ exit 0
     assert_eq!(frame.native_width, 600);
     assert_eq!(frame.native_height, 1200);
     assert_eq!(frame.rgba.len(), 270 * 540 * 4);
-    assert!(podra_app::video::rgba_frame_to_render_image(&frame).is_some());
+    assert!(podra_app::video::rgba_frame_to_render_image(frame.clone()).is_some());
 
     // Verify InputEvent::Swipe dispatches using native display dimensions.
     source

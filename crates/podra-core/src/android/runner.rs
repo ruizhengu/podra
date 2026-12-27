@@ -71,6 +71,10 @@ impl CommandOutput {
 #[async_trait]
 pub(super) trait CommandRunner: Send + Sync {
     async fn run(&self, spec: CommandSpec) -> Result<CommandOutput, PodraError>;
+    /// Runs `spec`, returning `Ok(None)` when the executable does not exist (`ErrorKind::NotFound`).
+    async fn run_optional(&self, spec: CommandSpec) -> Result<Option<CommandOutput>, PodraError> {
+        self.run(spec).await.map(Some)
+    }
     async fn spawn_background(&self, spec: CommandSpec) -> Result<u32, PodraError>;
     fn is_process_alive(&self, pid: u32) -> bool;
     /// Returns `true` when `pid` is alive and appears to be an Android emulator/QEMU process.
@@ -112,7 +116,7 @@ impl SystemCommandRunner {
 
 #[async_trait]
 impl CommandRunner for SystemCommandRunner {
-    async fn run(&self, spec: CommandSpec) -> Result<CommandOutput, PodraError> {
+    async fn run_optional(&self, spec: CommandSpec) -> Result<Option<CommandOutput>, PodraError> {
         let mut cmd = Command::new(&spec.program);
         cmd.args(&spec.args)
             .stdin(Stdio::null())
@@ -123,24 +127,36 @@ impl CommandRunner for SystemCommandRunner {
             cmd.env(k, v);
         }
 
-        let output = tokio::time::timeout(DEFAULT_COMMAND_TIMEOUT, cmd.output())
-            .await
-            .map_err(|_| PodraError::Backend {
+        match tokio::time::timeout(DEFAULT_COMMAND_TIMEOUT, cmd.output()).await {
+            Ok(Ok(output)) => Ok(Some(CommandOutput {
+                status_code: output.status.code().unwrap_or(-1),
+                stdout: output.stdout,
+                stderr: output.stderr,
+            })),
+            Ok(Err(err)) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Ok(Err(err)) => Err(PodraError::Backend {
+                message: format!("failed to execute `{}`: {err}", spec.program.display()),
+            }),
+            Err(_) => Err(PodraError::Backend {
                 message: format!(
                     "command `{}` timed out after {}s",
                     spec.program.display(),
                     DEFAULT_COMMAND_TIMEOUT.as_secs()
                 ),
-            })?
-            .map_err(|err| PodraError::Backend {
-                message: format!("failed to execute `{}`: {err}", spec.program.display()),
-            })?;
+            }),
+        }
+    }
 
-        Ok(CommandOutput {
-            status_code: output.status.code().unwrap_or(-1),
-            stdout: output.stdout,
-            stderr: output.stderr,
-        })
+    async fn run(&self, spec: CommandSpec) -> Result<CommandOutput, PodraError> {
+        let program = spec.program.clone();
+        self.run_optional(spec)
+            .await?
+            .ok_or_else(|| PodraError::Backend {
+                message: format!(
+                    "failed to execute `{}`: No such file or directory",
+                    program.display()
+                ),
+            })
     }
 
     async fn spawn_background(&self, spec: CommandSpec) -> Result<u32, PodraError> {

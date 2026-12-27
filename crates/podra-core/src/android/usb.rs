@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 
 use crate::android::adb::{
-    AdbDeviceState, exec_adb_op, parse_adb_devices_l, recover_adb_device, run_adb,
+    AdbDeviceState, exec_adb_op, parse_adb_devices_l, recover_adb_device, resolve_adb_binary,
+    run_adb, run_adb_discover,
 };
 use crate::android::runner::{CommandRunner, SystemCommandRunner};
 use crate::backend::{
@@ -77,13 +78,11 @@ impl AndroidUsbAdapter {
 #[async_trait]
 impl DeviceBackend for AndroidUsbAdapter {
     async fn discover(&self) -> Result<Vec<DiscoveredDevice>, PodraError> {
-        let out = run_adb(
-            self.runner.as_ref(),
-            &self.config.adb_bin,
-            None,
-            &["devices", "-l"],
-        )
-        .await?;
+        let adb_bin = resolve_adb_binary(&self.config.adb_bin);
+        let Some(out) = run_adb_discover(self.runner.as_ref(), &adb_bin).await? else {
+            crate::lock_unpoisoned(&self.instances).clear();
+            return Ok(Vec::new());
+        };
         if !out.success() {
             return Err(PodraError::Backend {
                 message: format!("adb devices -l failed: {}", out.stderr_str().trim()),
@@ -106,7 +105,7 @@ impl DeviceBackend for AndroidUsbAdapter {
 
             let api_level = match run_adb(
                 self.runner.as_ref(),
-                &self.config.adb_bin,
+                &adb_bin,
                 Some(&entry.serial),
                 &["shell", "getprop", "ro.build.version.sdk"],
             )
@@ -182,18 +181,13 @@ impl DeviceBackend for AndroidUsbAdapter {
         op: DeviceOp,
     ) -> Result<DeviceOpResult, PodraError> {
         self.verify_instance(handle)?;
-        exec_adb_op(
-            self.runner.as_ref(),
-            &self.config.adb_bin,
-            handle,
-            op,
-            false,
-        )
-        .await
+        let adb_bin = resolve_adb_binary(&self.config.adb_bin);
+        exec_adb_op(self.runner.as_ref(), &adb_bin, handle, op, false).await
     }
 
     async fn health_recover(&self, handle: &DeviceHandle) -> Result<HealthState, PodraError> {
         self.verify_instance(handle)?;
-        recover_adb_device(self.runner.as_ref(), &self.config.adb_bin, &handle.serial).await
+        let adb_bin = resolve_adb_binary(&self.config.adb_bin);
+        recover_adb_device(self.runner.as_ref(), &adb_bin, &handle.serial).await
     }
 }

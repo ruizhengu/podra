@@ -1,10 +1,11 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 
 use crate::android::runner::{CommandOutput, CommandRunner, CommandSpec};
 use crate::backend::{DeviceHandle, HealthState};
+use crate::config::default_podra_dir;
 use crate::error::PodraError;
 use crate::types::{DeviceId, DeviceOp, DeviceOpResult};
 
@@ -153,6 +154,142 @@ pub(super) async fn run_adb(
     runner.run(spec).await
 }
 
+fn candidate_sdk_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::with_capacity(3);
+    for var in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
+        if let Some(val) = std::env::var_os(var)
+            && !val.is_empty()
+        {
+            let path = PathBuf::from(val);
+            if !roots.contains(&path) {
+                roots.push(path);
+            }
+        }
+    }
+    let podra_sdk = default_podra_dir().join("sdk");
+    if !roots.contains(&podra_sdk) {
+        roots.push(podra_sdk);
+    }
+    roots
+}
+
+fn find_on_path(binary: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(binary);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn resolve_sdk_binary(
+    configured: &Path,
+    sdk_rel_path: &[&str],
+    path_name: Option<&str>,
+) -> PathBuf {
+    if configured.is_file() {
+        return configured.to_path_buf();
+    }
+    for root in candidate_sdk_roots() {
+        let mut candidate = root;
+        for seg in sdk_rel_path {
+            candidate.push(seg);
+        }
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    if let Some(name) = path_name
+        && let Some(found) = find_on_path(name)
+    {
+        return found;
+    }
+    configured.to_path_buf()
+}
+
+/// Resolves the effective `adb` binary path, re-probing local SDK roots and `PATH` when the
+/// configured path does not exist on disk yet (e.g., SDK installed after daemon startup).
+pub(super) fn resolve_adb_binary(configured: &Path) -> PathBuf {
+    resolve_sdk_binary(configured, &["platform-tools", "adb"], Some("adb"))
+}
+
+/// Resolves the effective `emulator` binary path, re-probing local SDK roots when the configured
+/// path does not exist on disk yet.
+pub(super) fn resolve_emulator_binary(configured: &Path) -> PathBuf {
+    resolve_sdk_binary(configured, &["emulator", "emulator"], Some("emulator"))
+}
+
+/// Resolves the effective Android SDK root directory, re-probing local SDK roots when the
+/// configured path is missing or does not exist on disk yet.
+pub(super) fn resolve_sdk_root(configured: Option<&Path>) -> Option<PathBuf> {
+    if let Some(path) = configured
+        && path.is_dir()
+    {
+        return Some(path.to_path_buf());
+    }
+    for root in candidate_sdk_roots() {
+        if root.is_dir() {
+            return Some(root);
+        }
+    }
+    configured.map(Path::to_path_buf)
+}
+
+/// Runs `adb devices -l` for fleet discovery, returning `Ok(None)` when `adb` is not installed
+/// yet so first-run `list_devices()` / `podra ps` / `podra-app` startup succeeds cleanly with
+/// zero devices instead of surfacing a hard backend error.
+pub(super) async fn run_adb_discover(
+    runner: &dyn CommandRunner,
+    adb_bin: &Path,
+) -> Result<Option<CommandOutput>, PodraError> {
+    let spec = CommandSpec::new(adb_bin).args(["devices", "-l"]);
+    let out = runner.run_optional(spec).await?;
+    if out.is_none() {
+        tracing::debug!(
+            adb = %adb_bin.display(),
+            "adb binary not found during discovery; treating fleet as empty until SDK is installed"
+        );
+    }
+    Ok(out)
+}
+
+fn validate_keycode(raw: &str) -> Result<&str, PodraError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return Err(PodraError::InvalidInput {
+            message: "press_key `keycode` must be a non-empty Android keycode name or integer"
+                .to_owned(),
+        });
+    }
+    if trimmed.chars().all(|c| c.is_ascii_digit()) {
+        let parsed = trimmed
+            .parse::<u32>()
+            .map_err(|_| PodraError::InvalidInput {
+                message: format!("invalid numeric Android keycode `{trimmed}`"),
+            })?;
+        if parsed > 999 {
+            return Err(PodraError::InvalidInput {
+                message: format!("numeric Android keycode `{parsed}` out of range (0..=999)"),
+            });
+        }
+        return Ok(trimmed);
+    }
+    if trimmed.starts_with("KEYCODE_")
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+    {
+        return Ok(trimmed);
+    }
+    Err(PodraError::InvalidInput {
+        message: format!(
+            "invalid Android keycode `{trimmed}` (expected `KEYCODE_*` or integer 0..=999)"
+        ),
+    })
+}
+
 pub(super) async fn exec_adb_op(
     runner: &dyn CommandRunner,
     adb_bin: &Path,
@@ -289,6 +426,90 @@ pub(super) async fn exec_adb_op(
                 });
             }
             Ok(DeviceOpResult::UiTree { xml })
+        }
+        DeviceOp::Tap { x, y } => {
+            let x_str = x.to_string();
+            let y_str = y.to_string();
+            run_adb_checked(
+                runner,
+                adb_bin,
+                handle,
+                &["shell", "input", "tap", &x_str, &y_str],
+            )
+            .await?;
+            Ok(DeviceOpResult::Ok {
+                message: format!("tapped ({x}, {y})"),
+            })
+        }
+        DeviceOp::Swipe {
+            x1,
+            y1,
+            x2,
+            y2,
+            duration_ms,
+        } => {
+            if let Some(ms) = duration_ms
+                && (ms == 0 || ms > 60_000)
+            {
+                return Err(PodraError::InvalidInput {
+                    message: format!("swipe duration_ms must be between 1 and 60000 (got {ms})"),
+                });
+            }
+            let x1_str = x1.to_string();
+            let y1_str = y1.to_string();
+            let x2_str = x2.to_string();
+            let y2_str = y2.to_string();
+            let dur_str = duration_ms.map(|ms| ms.to_string());
+            let mut args = vec![
+                "shell", "input", "swipe", &x1_str, &y1_str, &x2_str, &y2_str,
+            ];
+            if let Some(ref dur) = dur_str {
+                args.push(dur.as_str());
+            }
+            run_adb_checked(runner, adb_bin, handle, &args).await?;
+            Ok(DeviceOpResult::Ok {
+                message: format!(
+                    "swiped ({x1}, {y1}) -> ({x2}, {y2}) in {}ms",
+                    duration_ms.unwrap_or(300)
+                ),
+            })
+        }
+        DeviceOp::InputText { text } => {
+            if text.is_empty() || text.len() > 4096 {
+                return Err(PodraError::InvalidInput {
+                    message: "input_text `text` must be between 1 and 4096 bytes".to_owned(),
+                });
+            }
+            if text.chars().any(char::is_control) {
+                return Err(PodraError::InvalidInput {
+                    message: "input_text `text` cannot contain control characters; use press_key for enter/tab/backspace".to_owned(),
+                });
+            }
+            let adb_escaped = text.replace(' ', "%s");
+            let quoted = shell_quote(&adb_escaped);
+            run_adb_checked(
+                runner,
+                adb_bin,
+                handle,
+                &["shell", "input", "text", &quoted],
+            )
+            .await?;
+            Ok(DeviceOpResult::Ok {
+                message: format!("typed {} character(s)", text.chars().count()),
+            })
+        }
+        DeviceOp::PressKey { keycode } => {
+            let valid = validate_keycode(&keycode)?;
+            run_adb_checked(
+                runner,
+                adb_bin,
+                handle,
+                &["shell", "input", "keyevent", valid],
+            )
+            .await?;
+            Ok(DeviceOpResult::Ok {
+                message: format!("pressed key {valid}"),
+            })
         }
     }
 }
