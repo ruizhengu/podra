@@ -37,3 +37,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 zip = { version = "2.2", default-features = false, features = ["deflate"] }
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+await_holding_lock = "deny"
