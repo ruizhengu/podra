@@ -5,7 +5,10 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_trait::async_trait;
+use gpui::RenderImage;
+use image::{Frame as ImageFrame, RgbaImage};
 use podra_core::{DeviceId, DeviceSnapshot, PodraError};
+use smallvec::smallvec;
 use tokio::sync::watch;
 use uuid::Uuid;
 
@@ -127,12 +130,68 @@ pub enum InputEvent {
         screen_width: u32,
         screen_height: u32,
     },
+    Swipe {
+        x1_norm: f32,
+        y1_norm: f32,
+        x2_norm: f32,
+        y2_norm: f32,
+        duration_ms: u32,
+        screen_width: u32,
+        screen_height: u32,
+    },
     KeyPress {
         android_keycode: u32,
     },
     Text {
         text: String,
     },
+}
+
+/// Converts a decoded RGBA8 [`VideoFrame`] into a GPUI [`RenderImage`] (BGRA pixel order).
+///
+/// Returns `None` if dimensions are zero or `frame.rgba.len() != width * height * 4`.
+#[must_use]
+pub fn rgba_frame_to_render_image(frame: &VideoFrame) -> Option<Arc<RenderImage>> {
+    if frame.width == 0 || frame.height == 0 {
+        return None;
+    }
+    let expected_len = usize::try_from(frame.width)
+        .ok()?
+        .checked_mul(usize::try_from(frame.height).ok()?)?
+        .checked_mul(4)?;
+    if frame.rgba.len() != expected_len {
+        return None;
+    }
+
+    let mut bgra = Vec::with_capacity(expected_len);
+    let (chunks, _) = frame.rgba.as_chunks::<4>();
+    for px in chunks {
+        bgra.push(px[2]); // B
+        bgra.push(px[1]); // G
+        bgra.push(px[0]); // R
+        bgra.push(px[3]); // A
+    }
+    let buf = RgbaImage::from_raw(frame.width, frame.height, bgra)?;
+    Some(Arc::new(RenderImage::new(smallvec![ImageFrame::new(buf)])))
+}
+
+/// Maps a window-space pointer position into clamped `[0.0, 1.0]` normalized coordinates inside a
+/// screen rectangle. Returns `None` if `width <= 0.0` or `height <= 0.0`.
+#[must_use]
+pub fn normalize_screen_point(
+    x: f32,
+    y: f32,
+    origin_x: f32,
+    origin_y: f32,
+    width: f32,
+    height: f32,
+) -> Option<(f32, f32)> {
+    if width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    let nx = ((x - origin_x) / width).clamp(0.0, 1.0);
+    let ny = ((y - origin_y) / height).clamp(0.0, 1.0);
+    Some((nx, ny))
 }
 
 /// Active live frame subscription backed by a single-slot latest-frame mailbox (`watch`).

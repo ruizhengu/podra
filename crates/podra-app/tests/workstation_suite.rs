@@ -929,3 +929,157 @@ echo '{{"type":"result","status":"success"}}'
         "scratch workspace must be deleted on stop_session"
     );
 }
+
+#[test]
+fn rgba_frame_to_render_image_converts_valid_frames_and_rejects_malformed_buffers() {
+    use podra_app::video::{VideoFrame, rgba_frame_to_render_image};
+
+    let valid = VideoFrame {
+        seq: 1,
+        width: 2,
+        height: 2,
+        rgba: vec![
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+        ]
+        .into(),
+    };
+    assert!(rgba_frame_to_render_image(&valid).is_some());
+
+    let wrong_len = VideoFrame {
+        seq: 2,
+        width: 2,
+        height: 2,
+        rgba: vec![0u8; 8].into(),
+    };
+    assert!(rgba_frame_to_render_image(&wrong_len).is_none());
+
+    let zero_dim = VideoFrame {
+        seq: 3,
+        width: 0,
+        height: 2,
+        rgba: Vec::new().into(),
+    };
+    assert!(rgba_frame_to_render_image(&zero_dim).is_none());
+}
+
+#[test]
+fn normalize_screen_coordinates_maps_bounds_and_clamps_out_of_range() {
+    use podra_app::video::normalize_screen_point;
+
+    assert_eq!(
+        normalize_screen_point(150.0, 250.0, 100.0, 200.0, 200.0, 400.0),
+        Some((0.25, 0.125))
+    );
+    assert_eq!(
+        normalize_screen_point(50.0, 900.0, 100.0, 200.0, 200.0, 400.0),
+        Some((0.0, 1.0))
+    );
+    assert_eq!(
+        normalize_screen_point(10.0, 10.0, 0.0, 0.0, 0.0, 400.0),
+        None
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn scrcpy_frame_source_live_screencap_pump_decodes_png_and_cleans_up_on_detach() {
+    use std::io::Cursor;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let png_path = tmp.path().join("frame.png");
+    let swipe_log = tmp.path().join("swipe.log");
+    let fake_adb = tmp.path().join("adb");
+
+    // Generate a valid 4x8 PNG fixture using the workspace `image` crate.
+    let img_buf = image::RgbaImage::from_pixel(4, 8, image::Rgba([0x12, 0x34, 0x56, 0xFF]));
+    let mut png_bytes = Vec::new();
+    img_buf
+        .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+        .expect("encode png");
+    std::fs::write(&png_path, &png_bytes).expect("write png");
+
+    let script = format!(
+        r#"#!/bin/sh
+if [ "$3" = "exec-out" ] && [ "$4" = "screencap" ]; then
+  cat "{}"
+  exit 0
+fi
+if [ "$3" = "shell" ] && [ "$4" = "input" ] && [ "$5" = "swipe" ]; then
+  echo "$6 $7 $8 $9 ${{10}}" > "{}"
+  exit 0
+fi
+exit 0
+"#,
+        png_path.display(),
+        swipe_log.display()
+    );
+    std::fs::write(&fake_adb, script).expect("write fake adb");
+    std::fs::set_permissions(&fake_adb, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod fake adb");
+
+    let source = ScrcpyFrameSource::new(ScrcpyConfig {
+        adb_bin: fake_adb,
+        scrcpy_server_jar: None,
+        server_version: "3.1".to_owned(),
+    });
+    let mut handle = source
+        .attach(
+            StreamTarget {
+                device_id: DeviceId::new("emu-live"),
+                serial: "emulator-5554".to_owned(),
+                console_port: Some(5554),
+                grpc_port: None,
+            },
+            QualityTier::Focus1080p60,
+        )
+        .await
+        .expect("attach");
+
+    // Wait for the live screencap pump to publish its first decoded RGBA VideoFrame.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let frame = loop {
+        if let Some(f) = handle.frames.borrow().clone() {
+            break f;
+        }
+        tokio::time::timeout_at(deadline, handle.frames.changed())
+            .await
+            .expect("timed out waiting for live screencap frame")
+            .expect("watch channel open");
+    };
+    assert_eq!(frame.width, 4);
+    assert_eq!(frame.height, 8);
+    assert_eq!(frame.rgba.len(), 4 * 8 * 4);
+    assert!(podra_app::video::rgba_frame_to_render_image(&frame).is_some());
+
+    // Verify InputEvent::Swipe dispatches `adb -s emulator-5554 shell input swipe ...`.
+    source
+        .send_input(
+            &handle.stream_id,
+            InputEvent::Swipe {
+                x1_norm: 0.5,
+                y1_norm: 0.75,
+                x2_norm: 0.5,
+                y2_norm: 0.25,
+                duration_ms: 250,
+                screen_width: 1000,
+                screen_height: 2000,
+            },
+        )
+        .await
+        .expect("send swipe");
+    let recorded = std::fs::read_to_string(&swipe_log).expect("read swipe log");
+    assert_eq!(recorded.trim(), "500 1500 500 500 250");
+
+    // Detach cleanly stops the pump task.
+    source.detach(&handle.stream_id).await.expect("detach");
+    assert!(
+        source
+            .send_input(
+                &handle.stream_id,
+                InputEvent::KeyPress { android_keycode: 4 }
+            )
+            .await
+            .is_err()
+    );
+}
