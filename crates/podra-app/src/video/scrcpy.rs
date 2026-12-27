@@ -16,7 +16,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::net::tcp::OwnedWriteHalf;
 use tokio::process::Command;
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
@@ -45,17 +45,22 @@ const SCRCPY_SERVER_SHA256: &str =
     "958f0944a62f23b1f33a16e9eb14844c1a04b882ca175a738c16d23cb22b86c0";
 const MAX_H264_PACKET_BYTES: usize = 16 * 1024 * 1024;
 const SWIPE_INTERPOLATION_STEPS: u32 = 6;
+const MAX_CONSECUTIVE_DECODE_ERRORS: u32 = 5;
 
 const QUALITY_GRID: u8 = 0;
 const QUALITY_FOCUS: u8 = 1;
 const SCREENCAP_TIMEOUT: Duration = Duration::from_secs(4);
-const INPUT_TIMEOUT: Duration = Duration::from_secs(3);
+const ADB_CONTROL_TIMEOUT: Duration = Duration::from_secs(3);
+const HANDSHAKE_READ_TIMEOUT: Duration = Duration::from_secs(3);
+const PAYLOAD_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const CONTROL_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const GRID_POLL_INTERVAL: Duration = Duration::from_millis(700);
 const FOCUS_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const ERROR_BACKOFF_INTERVAL: Duration = Duration::from_millis(1000);
 
 type ControlWriter = Arc<tokio::sync::Mutex<Option<OwnedWriteHalf>>>;
+type ActiveForwardSlot = Arc<Mutex<Option<(PathBuf, String)>>>;
+type DimsSlot = Arc<Mutex<Option<(u32, u32)>>>;
 
 /// Configuration for [`ScrcpyFrameSource`] (unified Android Emulator + Physical USB video/input).
 #[derive(Debug, Clone)]
@@ -83,6 +88,9 @@ struct ActiveScrcpyStream {
     quality: Arc<AtomicU8>,
     quality_notify: Arc<Notify>,
     control_writer: ControlWriter,
+    current_video_dims: DimsSlot,
+    native_dims: DimsSlot,
+    active_forward: ActiveForwardSlot,
     pump_task: Option<JoinHandle<()>>,
 }
 
@@ -90,6 +98,14 @@ impl Drop for ActiveScrcpyStream {
     fn drop(&mut self) {
         if let Some(handle) = self.pump_task.take() {
             handle.abort();
+        }
+        if let Some((fwd_adb, fwd_local)) = lock_unpoisoned(&self.active_forward).take() {
+            let _ = std::process::Command::new(&fwd_adb)
+                .args(["-s", &self.serial, "forward", "--remove", &fwd_local])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
         }
     }
 }
@@ -152,20 +168,29 @@ fn decode_png_frame(png_bytes: &[u8], max_size: u32, seq: u64) -> Option<VideoFr
     })
 }
 
+fn file_matches_pinned_sha256(path: &Path) -> bool {
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    format!("{:x}", Sha256::digest(&bytes)) == SCRCPY_SERVER_SHA256
+}
+
 async fn ensure_scrcpy_server_jar(configured: Option<&Path>) -> Result<PathBuf, PodraError> {
     let Some(target_path) = configured else {
         return Err(PodraError::Transport {
             message: "scrcpy_server_jar disabled in config".to_owned(),
         });
     };
-    if target_path.is_file() {
+
+    // Verify pinned SHA-256 on local/system candidates before trusting them for ADB execution.
+    if file_matches_pinned_sha256(target_path) {
         return Ok(target_path.to_path_buf());
     }
     for system_path in [
         Path::new("/opt/homebrew/share/scrcpy/scrcpy-server"),
         Path::new("/usr/local/share/scrcpy/scrcpy-server"),
     ] {
-        if system_path.is_file() {
+        if file_matches_pinned_sha256(system_path) {
             return Ok(system_path.to_path_buf());
         }
     }
@@ -221,6 +246,17 @@ async fn ensure_scrcpy_server_jar(configured: Option<&Path>) -> Result<PathBuf, 
     Ok(target_path.to_path_buf())
 }
 
+async fn remove_adb_forward_bounded(adb_bin: &Path, serial: &str, forward_local: &str) {
+    let _ = tokio::time::timeout(
+        ADB_CONTROL_TIMEOUT,
+        Command::new(adb_bin)
+            .args(["-s", serial, "forward", "--remove", forward_local])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await;
+}
+
 async fn query_native_display_size(adb_bin: &Path, serial: &str) -> Option<(u32, u32)> {
     let out = tokio::time::timeout(
         Duration::from_secs(2),
@@ -236,7 +272,6 @@ async fn query_native_display_size(adb_bin: &Path, serial: &str) -> Option<(u32,
         return None;
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    // Prefer "Override size: WxH" if present, else "Physical size: WxH".
     let mut physical = None;
     for line in text.lines() {
         let trimmed = line.trim();
@@ -374,6 +409,29 @@ pub fn encode_scrcpy_control_packet(event: &InputEvent) -> Vec<Vec<u8>> {
             *screen_height,
             0,
         )],
+        InputEvent::Tap {
+            x_norm,
+            y_norm,
+            screen_width,
+            screen_height,
+        } => vec![
+            encode_touch_packet(
+                ANDROID_MOTION_ACTION_DOWN,
+                *x_norm,
+                *y_norm,
+                *screen_width,
+                *screen_height,
+                0xFFFF,
+            ),
+            encode_touch_packet(
+                ANDROID_MOTION_ACTION_UP,
+                *x_norm,
+                *y_norm,
+                *screen_width,
+                *screen_height,
+                0,
+            ),
+        ],
         InputEvent::Swipe {
             x1_norm,
             y1_norm,
@@ -431,6 +489,61 @@ pub fn encode_scrcpy_control_packet(event: &InputEvent) -> Vec<Vec<u8>> {
     }
 }
 
+/// Re-targets touch/tap/swipe dimensions to `video_dims` for `scrcpy` v3.1 `PositionMapper.java`,
+/// which requires exact equality with the current encoded video dimensions.
+fn retarget_event_for_scrcpy(event: &InputEvent, video_dims: Option<(u32, u32)>) -> InputEvent {
+    let Some((vw, vh)) = video_dims else {
+        return event.clone();
+    };
+    match event {
+        InputEvent::TouchDown { x_norm, y_norm, .. } => InputEvent::TouchDown {
+            x_norm: *x_norm,
+            y_norm: *y_norm,
+            screen_width: vw,
+            screen_height: vh,
+        },
+        InputEvent::TouchMove { x_norm, y_norm, .. } => InputEvent::TouchMove {
+            x_norm: *x_norm,
+            y_norm: *y_norm,
+            screen_width: vw,
+            screen_height: vh,
+        },
+        InputEvent::TouchUp { x_norm, y_norm, .. } => InputEvent::TouchUp {
+            x_norm: *x_norm,
+            y_norm: *y_norm,
+            screen_width: vw,
+            screen_height: vh,
+        },
+        InputEvent::Tap { x_norm, y_norm, .. } => InputEvent::Tap {
+            x_norm: *x_norm,
+            y_norm: *y_norm,
+            screen_width: vw,
+            screen_height: vh,
+        },
+        InputEvent::Swipe {
+            x1_norm,
+            y1_norm,
+            x2_norm,
+            y2_norm,
+            duration_ms,
+            ..
+        } => InputEvent::Swipe {
+            x1_norm: *x1_norm,
+            y1_norm: *y1_norm,
+            x2_norm: *x2_norm,
+            y2_norm: *y2_norm,
+            duration_ms: *duration_ms,
+            screen_width: vw,
+            screen_height: vh,
+        },
+        other => other.clone(),
+    }
+}
+
+fn norm_to_px(norm: f32, dim: u32) -> i32 {
+    (norm.clamp(0.0, 1.0) * dim as f32).round() as i32
+}
+
 fn encode_touch_packet(
     action: u8,
     x_norm: f32,
@@ -439,10 +552,8 @@ fn encode_touch_packet(
     screen_height: u32,
     pressure: u16,
 ) -> Vec<u8> {
-    let clamped_x = x_norm.clamp(0.0, 1.0);
-    let clamped_y = y_norm.clamp(0.0, 1.0);
-    let px_x = (clamped_x * screen_width as f32).round() as i32;
-    let px_y = (clamped_y * screen_height as f32).round() as i32;
+    let px_x = norm_to_px(x_norm, screen_width);
+    let px_y = norm_to_px(y_norm, screen_height);
     let w_u16 = u16::try_from(screen_width).unwrap_or(u16::MAX);
     let h_u16 = u16::try_from(screen_height).unwrap_or(u16::MAX);
 
@@ -497,6 +608,9 @@ struct ScrcpyPumpCtx {
     quality_flag: Arc<AtomicU8>,
     quality_notify: Arc<Notify>,
     control_writer: ControlWriter,
+    current_video_dims: DimsSlot,
+    native_dims: DimsSlot,
+    active_forward: ActiveForwardSlot,
     tx: watch::Sender<Option<VideoFrame>>,
 }
 
@@ -534,7 +648,6 @@ async fn run_stream_pump(ctx: ScrcpyPumpCtx) {
         let quality = quality_from_u8(ctx.quality_flag.load(Ordering::Relaxed));
         match run_single_scrcpy_session(&ctx, &jar_path, quality, &mut seq).await {
             Ok(()) => {
-                // Clean restart (e.g., quality-tier switch); reconnect immediately with zero flash.
                 consecutive_failures = 0;
             }
             Err(err) => {
@@ -573,7 +686,6 @@ async fn run_single_scrcpy_session(
 ) -> Result<(), PodraError> {
     let adb_bin = resolve_adb_binary(&ctx.configured_adb);
 
-    // 1. Push scrcpy-server.jar onto the device (fast no-op when already cached on /data/local/tmp).
     let push_out = tokio::time::timeout(
         Duration::from_secs(5),
         Command::new(&adb_bin)
@@ -603,26 +715,35 @@ async fn run_single_scrcpy_session(
         });
     }
 
-    let native_dims = query_native_display_size(&adb_bin, &ctx.serial).await;
+    if let Some(dims) = query_native_display_size(&adb_bin, &ctx.serial).await {
+        *lock_unpoisoned(&ctx.native_dims) = Some(dims);
+    }
+
     let scid = generate_scid();
     let local_port = allocate_ephemeral_port()?;
     let forward_local = format!("tcp:{local_port}");
     let forward_remote = format!("localabstract:scrcpy_{scid:08x}");
 
-    let fwd_out = Command::new(&adb_bin)
-        .args([
-            "-s",
-            &ctx.serial,
-            "forward",
-            &forward_local,
-            &forward_remote,
-        ])
-        .kill_on_drop(true)
-        .output()
-        .await
-        .map_err(|err| PodraError::Transport {
-            message: format!("adb forward failed: {err}"),
-        })?;
+    let fwd_out = tokio::time::timeout(
+        ADB_CONTROL_TIMEOUT,
+        Command::new(&adb_bin)
+            .args([
+                "-s",
+                &ctx.serial,
+                "forward",
+                &forward_local,
+                &forward_remote,
+            ])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| PodraError::Transport {
+        message: "adb forward timed out".to_owned(),
+    })?
+    .map_err(|err| PodraError::Transport {
+        message: format!("adb forward failed: {err}"),
+    })?;
     if !fwd_out.status.success() {
         return Err(PodraError::Transport {
             message: format!(
@@ -632,7 +753,9 @@ async fn run_single_scrcpy_session(
         });
     }
 
-    // Spawn scrcpy-server inside Android's ART runtime (`kill_on_drop(true)`).
+    // Record the active forward so `detach()` can remove it even if this task is aborted.
+    *lock_unpoisoned(&ctx.active_forward) = Some((adb_bin.clone(), forward_local.clone()));
+
     let server_args = build_server_launch_args_for_version(&ctx.server_version, quality, scid);
     let mut server_cmd = Command::new(&adb_bin);
     server_cmd
@@ -642,20 +765,26 @@ async fn run_single_scrcpy_session(
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    let mut server_child = server_cmd.spawn().map_err(|err| PodraError::Transport {
-        message: format!("failed to launch scrcpy-server: {err}"),
-    })?;
+    let mut server_child = match server_cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            let _ = lock_unpoisoned(&ctx.active_forward).take();
+            remove_adb_forward_bounded(&adb_bin, &ctx.serial, &forward_local).await;
+            return Err(PodraError::Transport {
+                message: format!("failed to launch scrcpy-server: {err}"),
+            });
+        }
+    };
 
-    // Ensure the forward tunnel and control writer are cleaned up on every exit path.
-    let result = run_connected_scrcpy_sockets(ctx, local_port, native_dims, seq).await;
+    let result = run_connected_scrcpy_sockets(ctx, local_port, seq).await;
 
     *ctx.control_writer.lock().await = None;
+    *lock_unpoisoned(&ctx.current_video_dims) = None;
     let _ = server_child.kill().await;
-    let _ = Command::new(&adb_bin)
-        .args(["-s", &ctx.serial, "forward", "--remove", &forward_local])
-        .kill_on_drop(true)
-        .output()
-        .await;
+    let active_fwd = lock_unpoisoned(&ctx.active_forward).take();
+    if let Some((fwd_adb, fwd_local)) = active_fwd {
+        remove_adb_forward_bounded(&fwd_adb, &ctx.serial, &fwd_local).await;
+    }
 
     result
 }
@@ -663,13 +792,11 @@ async fn run_single_scrcpy_session(
 async fn run_connected_scrcpy_sockets(
     ctx: &ScrcpyPumpCtx,
     local_port: u16,
-    native_dims: Option<(u32, u32)>,
     seq: &mut u64,
 ) -> Result<(), PodraError> {
     let addr = format!("127.0.0.1:{local_port}");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
 
-    // Connect video socket and verify the 1-byte tunnel_forward dummy byte arrives.
     let mut video_stream = loop {
         match TcpStream::connect(&addr).await {
             Ok(mut stream) => {
@@ -703,7 +830,8 @@ async fn run_connected_scrcpy_sockets(
         }
     };
 
-    // Connect control socket (second accepted connection when video=true, audio=false, control=true).
+    // Connect control socket, but hold publishing `control_writer` until `ScrcpyVideoHeader`
+    // validates cleanly.
     let control_stream = tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(&addr))
         .await
         .map_err(|_| PodraError::Transport {
@@ -713,41 +841,76 @@ async fn run_connected_scrcpy_sockets(
             message: format!("failed to connect scrcpy control socket: {err}"),
         })?;
     let _ = control_stream.set_nodelay(true);
-    let (_ctrl_read, ctrl_write) = control_stream.into_split();
+    let (mut ctrl_read, ctrl_write) = control_stream.into_split();
+
+    // Drain device-to-host control messages (e.g., clipboard events) so the TCP receive buffer
+    // never fills and stalls `scrcpy-server`.
+    let ctrl_drain_handle = tokio::spawn(async move {
+        let _ = tokio::io::copy(&mut ctrl_read, &mut tokio::io::sink()).await;
+    });
+    struct AbortOnDrop(tokio::task::AbortHandle);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let _ctrl_drain_guard = AbortOnDrop(ctrl_drain_handle.abort_handle());
+
+    // Bounded handshake reads for 64-byte device name + 12-byte video codec header.
+    let mut device_name_buf = [0u8; 64];
+    tokio::time::timeout(
+        HANDSHAKE_READ_TIMEOUT,
+        video_stream.read_exact(&mut device_name_buf),
+    )
+    .await
+    .map_err(|_| PodraError::Transport {
+        message: "timed out reading scrcpy device name".to_owned(),
+    })?
+    .map_err(|err| PodraError::Transport {
+        message: format!("failed to read scrcpy device name: {err}"),
+    })?;
+
+    let mut codec_hdr_buf = [0u8; 12];
+    tokio::time::timeout(
+        HANDSHAKE_READ_TIMEOUT,
+        video_stream.read_exact(&mut codec_hdr_buf),
+    )
+    .await
+    .map_err(|_| PodraError::Transport {
+        message: "timed out reading scrcpy video header".to_owned(),
+    })?
+    .map_err(|err| PodraError::Transport {
+        message: format!("failed to read scrcpy video header: {err}"),
+    })?;
+    let video_hdr = parse_scrcpy_video_header(codec_hdr_buf)?;
+
+    *lock_unpoisoned(&ctx.current_video_dims) = Some((video_hdr.width, video_hdr.height));
     *ctx.control_writer.lock().await = Some(ctrl_write);
 
-    // Read 64-byte device name + 12-byte video codec header (`[codec:4][w:4][h:4]`).
-    let mut device_name_buf = [0u8; 64];
-    video_stream
-        .read_exact(&mut device_name_buf)
-        .await
-        .map_err(|err| PodraError::Transport {
-            message: format!("failed to read scrcpy device name: {err}"),
-        })?;
-    let mut codec_hdr_buf = [0u8; 12];
-    video_stream
-        .read_exact(&mut codec_hdr_buf)
-        .await
-        .map_err(|err| PodraError::Transport {
-            message: format!("failed to read scrcpy video header: {err}"),
-        })?;
-    let video_hdr = parse_scrcpy_video_header(codec_hdr_buf)?;
-    let (native_w, native_h) = native_dims.unwrap_or((video_hdr.width, video_hdr.height));
-
-    // Dedicated OS thread owns the thread-confined `VideoToolboxDecoder` (`!Send`) and publishes
-    // zero-swizzle `PixelFormat::Bgra8` frames directly into the `watch` mailbox.
-    let (pkt_tx, pkt_rx) = std::sync::mpsc::sync_channel::<(Vec<u8>, bool, u64)>(4);
+    // Dedicated OS thread owns the thread-confined `VideoToolboxDecoder` (`!Send`).
+    // Bounded `tokio::sync::mpsc::channel(4)` avoids blocking Tokio workers on send.
+    let (pkt_tx, mut pkt_rx) = mpsc::channel::<(Vec<u8>, bool, u64)>(4);
     let watch_tx = ctx.tx.clone();
+    let video_dims_ref = Arc::clone(&ctx.current_video_dims);
+    let native_dims_ref = Arc::clone(&ctx.native_dims);
+    let decoder_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let decoder_error_ref = Arc::clone(&decoder_error);
+
     let decoder_thread = std::thread::Builder::new()
         .name(format!("podra-vt-{}", ctx.serial))
         .spawn(move || {
             let mut decoder = VideoToolboxDecoder::new();
-            while let Ok((packet, is_config, frame_seq)) = pkt_rx.recv() {
+            let mut consecutive_errors: u32 = 0;
+            while let Some((packet, is_config, frame_seq)) = pkt_rx.blocking_recv() {
                 if watch_tx.is_closed() {
                     break;
                 }
                 match decoder.decode_annex_b(&packet, is_config) {
                     Ok(Some(decoded)) => {
+                        consecutive_errors = 0;
+                        *lock_unpoisoned(&video_dims_ref) = Some((decoded.width, decoded.height));
+                        let (native_w, native_h) = lock_unpoisoned(&native_dims_ref)
+                            .unwrap_or((decoded.width, decoded.height));
                         let _ = watch_tx.send(Some(VideoFrame {
                             seq: frame_seq,
                             width: decoded.width,
@@ -760,7 +923,18 @@ async fn run_connected_scrcpy_sockets(
                     }
                     Ok(None) => {}
                     Err(err) => {
-                        tracing::debug!(error = %err, "VideoToolbox packet decode skipped");
+                        consecutive_errors += 1;
+                        tracing::debug!(
+                            error = %err,
+                            consecutive = consecutive_errors,
+                            "VideoToolbox packet decode error"
+                        );
+                        if consecutive_errors >= MAX_CONSECUTIVE_DECODE_ERRORS {
+                            *lock_unpoisoned(&decoder_error_ref) = Some(format!(
+                                "VideoToolbox failed {consecutive_errors} consecutive packets: {err}"
+                            ));
+                            break;
+                        }
                     }
                 }
             }
@@ -769,7 +943,7 @@ async fn run_connected_scrcpy_sockets(
             message: format!("failed to spawn VideoToolbox decoder thread: {err}"),
         })?;
 
-    // Stream H.264 packets until EOF, quality switch, or watch closure.
+    // Stream H.264 packets until EOF, quality switch, decode failure, or watch closure.
     let mut hdr_buf = [0u8; 12];
     let loop_result: Result<(), PodraError> = loop {
         if ctx.tx.is_closed() {
@@ -777,8 +951,16 @@ async fn run_connected_scrcpy_sockets(
         }
         tokio::select! {
             biased;
+            _ = ctx.tx.closed() => {
+                break Ok(());
+            }
+            _ = pkt_tx.closed() => {
+                if let Some(msg) = lock_unpoisoned(&decoder_error).take() {
+                    break Err(PodraError::Transport { message: msg });
+                }
+                break Ok(());
+            }
             _ = ctx.quality_notify.notified() => {
-                // Quality tier changed: tear down and reconnect at the new tier cleanly.
                 break Ok(());
             }
             read_res = video_stream.read_exact(&mut hdr_buf) => {
@@ -797,16 +979,38 @@ async fn run_connected_scrcpy_sockets(
                 message: format!("invalid scrcpy H.264 packet size {size}"),
             });
         }
+
         let mut payload = vec![0u8; size];
-        video_stream
-            .read_exact(&mut payload)
-            .await
-            .map_err(|err| PodraError::Transport {
-                message: format!("scrcpy video payload read failed: {err}"),
-            })?;
+        let payload_read = tokio::select! {
+            biased;
+            _ = ctx.quality_notify.notified() => {
+                break Ok(());
+            }
+            res = tokio::time::timeout(PAYLOAD_READ_TIMEOUT, video_stream.read_exact(&mut payload)) => res,
+        };
+        match payload_read {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => {
+                break Err(PodraError::Transport {
+                    message: format!("scrcpy video payload read failed: {err}"),
+                });
+            }
+            Err(_) => {
+                break Err(PodraError::Transport {
+                    message: "scrcpy video payload read timed out".to_owned(),
+                });
+            }
+        }
 
         *seq = seq.wrapping_add(1);
-        if pkt_tx.send((payload, pkt_hdr.is_config, *seq)).is_err() {
+        if pkt_tx
+            .send((payload, pkt_hdr.is_config, *seq))
+            .await
+            .is_err()
+        {
+            if let Some(msg) = lock_unpoisoned(&decoder_error).take() {
+                break Err(PodraError::Transport { message: msg });
+            }
             break Ok(());
         }
     };
@@ -816,6 +1020,11 @@ async fn run_connected_scrcpy_sockets(
         let _ = decoder_thread.join();
     })
     .await;
+    if loop_result.is_ok()
+        && let Some(msg) = lock_unpoisoned(&decoder_error).take()
+    {
+        return Err(PodraError::Transport { message: msg });
+    }
     loop_result
 }
 
@@ -888,6 +1097,9 @@ impl FrameSource for ScrcpyFrameSource {
         let quality_flag = Arc::new(AtomicU8::new(quality_to_u8(quality)));
         let quality_notify = Arc::new(Notify::new());
         let control_writer: ControlWriter = Arc::new(tokio::sync::Mutex::new(None));
+        let current_video_dims: DimsSlot = Arc::new(Mutex::new(None));
+        let native_dims: DimsSlot = Arc::new(Mutex::new(None));
+        let active_forward: ActiveForwardSlot = Arc::new(Mutex::new(None));
 
         let pump_ctx = ScrcpyPumpCtx {
             serial: target.serial.clone(),
@@ -897,6 +1109,9 @@ impl FrameSource for ScrcpyFrameSource {
             quality_flag: Arc::clone(&quality_flag),
             quality_notify: Arc::clone(&quality_notify),
             control_writer: Arc::clone(&control_writer),
+            current_video_dims: Arc::clone(&current_video_dims),
+            native_dims: Arc::clone(&native_dims),
+            active_forward: Arc::clone(&active_forward),
             tx,
         };
         let pump_task = tokio::spawn(run_stream_pump(pump_ctx));
@@ -908,6 +1123,9 @@ impl FrameSource for ScrcpyFrameSource {
                 quality: quality_flag,
                 quality_notify,
                 control_writer,
+                current_video_dims,
+                native_dims,
+                active_forward,
                 pump_task: Some(pump_task),
             },
         );
@@ -929,38 +1147,45 @@ impl FrameSource for ScrcpyFrameSource {
             let entry = guard.get(stream_id).ok_or_else(|| PodraError::Transport {
                 message: format!("unknown scrcpy stream `{stream_id}`"),
             })?;
-            // Quality change pins the previous frame in the watch mailbox until the next frame decodes.
-            entry
-                .quality
-                .store(quality_to_u8(quality), Ordering::Relaxed);
-            Arc::clone(&entry.quality_notify)
+            let next_q = quality_to_u8(quality);
+            let prev_q = entry.quality.swap(next_q, Ordering::Relaxed);
+            (prev_q != next_q).then(|| Arc::clone(&entry.quality_notify))
         };
-        notify.notify_one();
+        if let Some(n) = notify {
+            n.notify_one();
+        }
         Ok(())
     }
 
     async fn send_input(&self, stream_id: &StreamId, event: InputEvent) -> Result<(), PodraError> {
-        let (serial, control_writer) = {
+        let (serial, control_writer, current_video_dims, native_dims) = {
             let guard = lock_unpoisoned(&self.streams);
             let entry = guard.get(stream_id).ok_or_else(|| PodraError::Transport {
                 message: format!("unknown scrcpy stream `{stream_id}`"),
             })?;
-            (entry.serial.clone(), Arc::clone(&entry.control_writer))
+            (
+                entry.serial.clone(),
+                Arc::clone(&entry.control_writer),
+                Arc::clone(&entry.current_video_dims),
+                Arc::clone(&entry.native_dims),
+            )
         };
 
-        let packets = encode_scrcpy_control_packet(&event);
-
-        // Fast path: write binary control packets directly into the open scrcpy control socket.
+        // Fast path: encode in current scrcpy video dimensions and write to the control socket.
         {
             let mut guard = control_writer.lock().await;
             if let Some(ref mut writer) = *guard {
-                let swipe_step_delay = match &event {
+                let video_dims = *lock_unpoisoned(&current_video_dims);
+                let scrcpy_event = retarget_event_for_scrcpy(&event, video_dims);
+                let packets = encode_scrcpy_control_packet(&scrcpy_event);
+                let swipe_step_delay = match &scrcpy_event {
                     InputEvent::Swipe { duration_ms, .. } => Some(Duration::from_millis(
                         u64::from((*duration_ms).clamp(50, 2000))
                             / u64::from(SWIPE_INTERPOLATION_STEPS.max(1)),
                     )),
                     _ => None,
                 };
+                let mut sent_any = false;
                 let mut write_ok = true;
                 for (idx, pkt) in packets.iter().enumerate() {
                     if idx > 0
@@ -977,24 +1202,51 @@ impl FrameSource for ScrcpyFrameSource {
                         write_ok = false;
                         break;
                     }
+                    sent_any = true;
                 }
                 if write_ok {
                     return Ok(());
                 }
                 *guard = None;
+                // Do not replay a partially delivered multi-packet gesture via ADB.
+                if sent_any {
+                    return Err(PodraError::Transport {
+                        message: "scrcpy control socket write failed mid-gesture".to_owned(),
+                    });
+                }
             }
         }
 
-        // Fallback path: dispatch via ADB shell input when in screencap fallback mode.
+        // Fallback path: dispatch via ADB shell input using physical native display dimensions.
+        let adb_bin = resolve_adb_binary(&self.config.adb_bin);
+        let cached_native = *lock_unpoisoned(&native_dims);
+        let resolved_native = match cached_native {
+            Some(dims) => Some(dims),
+            None => {
+                let queried = query_native_display_size(&adb_bin, &serial).await;
+                if let Some(dims) = queried {
+                    *lock_unpoisoned(&native_dims) = Some(dims);
+                }
+                queried
+            }
+        };
+
         let adb_args: Option<Vec<String>> = match event {
             InputEvent::TouchDown {
                 x_norm,
                 y_norm,
                 screen_width,
                 screen_height,
+            }
+            | InputEvent::Tap {
+                x_norm,
+                y_norm,
+                screen_width,
+                screen_height,
             } => {
-                let x = (x_norm.clamp(0.0, 1.0) * screen_width as f32).round() as i32;
-                let y = (y_norm.clamp(0.0, 1.0) * screen_height as f32).round() as i32;
+                let (w, h) = resolved_native.unwrap_or((screen_width, screen_height));
+                let x = norm_to_px(x_norm, w);
+                let y = norm_to_px(y_norm, h);
                 Some(vec![
                     "-s".to_owned(),
                     serial,
@@ -1014,10 +1266,11 @@ impl FrameSource for ScrcpyFrameSource {
                 screen_width,
                 screen_height,
             } => {
-                let x1 = (x1_norm.clamp(0.0, 1.0) * screen_width as f32).round() as i32;
-                let y1 = (y1_norm.clamp(0.0, 1.0) * screen_height as f32).round() as i32;
-                let x2 = (x2_norm.clamp(0.0, 1.0) * screen_width as f32).round() as i32;
-                let y2 = (y2_norm.clamp(0.0, 1.0) * screen_height as f32).round() as i32;
+                let (w, h) = resolved_native.unwrap_or((screen_width, screen_height));
+                let x1 = norm_to_px(x1_norm, w);
+                let y1 = norm_to_px(y1_norm, h);
+                let x2 = norm_to_px(x2_norm, w);
+                let y2 = norm_to_px(y2_norm, h);
                 let dur = duration_ms.clamp(50, 2000);
                 Some(vec![
                     "-s".to_owned(),
@@ -1052,9 +1305,8 @@ impl FrameSource for ScrcpyFrameSource {
         };
 
         if let Some(args) = adb_args {
-            let adb_bin = resolve_adb_binary(&self.config.adb_bin);
             let out = tokio::time::timeout(
-                INPUT_TIMEOUT,
+                ADB_CONTROL_TIMEOUT,
                 Command::new(&adb_bin)
                     .args(&args)
                     .kill_on_drop(true)
@@ -1079,11 +1331,16 @@ impl FrameSource for ScrcpyFrameSource {
 
     async fn detach(&self, stream_id: &StreamId) -> Result<(), PodraError> {
         let removed = lock_unpoisoned(&self.streams).remove(stream_id);
-        if let Some(mut entry) = removed
-            && let Some(handle) = entry.pump_task.take()
-        {
-            handle.abort();
-            let _ = handle.await;
+        if let Some(mut entry) = removed {
+            if let Some(handle) = entry.pump_task.take() {
+                handle.abort();
+                let _ = handle.await;
+            }
+            // Remove any registered ADB forward that was active when the pump was aborted.
+            let active_fwd = lock_unpoisoned(&entry.active_forward).take();
+            if let Some((fwd_adb, fwd_local)) = active_fwd {
+                remove_adb_forward_bounded(&fwd_adb, &entry.serial, &fwd_local).await;
+            }
         }
         Ok(())
     }

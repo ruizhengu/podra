@@ -170,20 +170,22 @@ mod macos {
     }
 
     unsafe extern "C" fn vt_output_callback(
-        _decompression_output_ref_con: *mut c_void,
-        source_frame_ref_con: *mut c_void,
+        decompression_output_ref_con: *mut c_void,
+        _source_frame_ref_con: *mut c_void,
         status: OSStatus,
         _info_flags: u32,
         image_buffer: CVImageBufferRef,
         _presentation_time_stamp: CMTime,
         _presentation_duration: CMTime,
     ) {
-        if source_frame_ref_con.is_null() {
+        if decompression_output_ref_con.is_null() {
             return;
         }
-        // SAFETY: `source_frame_ref_con` points to the stack-pinned `DecodeOutputSlot` in
-        // `decode_annex_b`, which runs synchronously (`decode_flags = 0`) on this same thread.
-        let slot = unsafe { &mut *source_frame_ref_con.cast::<DecodeOutputSlot>() };
+        // SAFETY: `decompression_output_ref_con` points to the heap-stable `Box<DecodeOutputSlot>`
+        // owned by `VideoToolboxDecoder`. `teardown_session()` invalidates and releases the
+        // `VTDecompressionSession` before `output_slot` is dropped, so this pointer is always valid
+        // for the full lifetime of the session.
+        let slot = unsafe { &mut *decompression_output_ref_con.cast::<DecodeOutputSlot>() };
         if status != 0 || image_buffer.is_null() {
             slot.error = Some(status);
             return;
@@ -237,6 +239,7 @@ mod macos {
         pps: Option<Vec<u8>>,
         format_desc: CMFormatDescriptionRef,
         session: VTDecompressionSessionRef,
+        output_slot: Box<DecodeOutputSlot>,
         awaiting_idr: bool,
     }
 
@@ -254,6 +257,10 @@ mod macos {
                 pps: None,
                 format_desc: ptr::null(),
                 session: ptr::null_mut(),
+                output_slot: Box::new(DecodeOutputSlot {
+                    frame: None,
+                    error: None,
+                }),
                 awaiting_idr: true,
             }
         }
@@ -306,14 +313,21 @@ mod macos {
             }
 
             let pixel_format = K_CV_PIXEL_FORMAT_TYPE_32BGRA;
+            let slot_ptr: *mut c_void = (&raw mut *self.output_slot).cast::<c_void>();
             // SAFETY: creates a temporary CFNumber + CFDictionary requesting 32BGRA output,
-            // both released immediately after `VTDecompressionSessionCreate`.
+            // null-checked before use and released immediately after `VTDecompressionSessionCreate`.
             let (session, vt_status) = unsafe {
                 let pf_num = CFNumberCreate(
                     kCFAllocatorDefault,
                     K_CF_NUMBER_SINT32_TYPE,
                     (&raw const pixel_format).cast::<c_void>(),
                 );
+                if pf_num.is_null() {
+                    CFRelease(format_desc);
+                    return Err(PodraError::Transport {
+                        message: "CFNumberCreate returned null for BGRA pixel format".to_owned(),
+                    });
+                }
                 let keys = [kCVPixelBufferPixelFormatTypeKey];
                 let vals = [pf_num];
                 let attrs = CFDictionaryCreate(
@@ -326,7 +340,7 @@ mod macos {
                 );
                 let cb = VTDecompressionOutputCallbackRecord {
                     decompression_output_callback: vt_output_callback,
-                    decompression_output_ref_con: ptr::null_mut(),
+                    decompression_output_ref_con: slot_ptr,
                 };
                 let mut session_out: VTDecompressionSessionRef = ptr::null_mut();
                 let status = VTDecompressionSessionCreate(
@@ -340,9 +354,7 @@ mod macos {
                 if !attrs.is_null() {
                     CFRelease(attrs);
                 }
-                if !pf_num.is_null() {
-                    CFRelease(pf_num);
-                }
+                CFRelease(pf_num);
                 (session_out, status)
             };
 
@@ -428,10 +440,8 @@ mod macos {
                 return Ok(None);
             }
 
-            let mut slot = DecodeOutputSlot {
-                frame: None,
-                error: None,
-            };
+            self.output_slot.frame = None;
+            self.output_slot.error = None;
 
             // SAFETY: `avcc` stays alive and unmodified across the synchronous
             // `VTDecompressionSessionDecodeFrame` call (`kCFAllocatorNull` does not free it),
@@ -482,7 +492,7 @@ mod macos {
                     self.session,
                     sample_buf,
                     0, // Synchronous decode: callback finishes before returning.
-                    (&raw mut slot).cast::<c_void>(),
+                    ptr::null_mut(),
                     &raw mut info_flags,
                 );
 
@@ -492,23 +502,26 @@ mod macos {
             };
 
             if decode_status != 0 {
-                self.awaiting_idr = true;
+                // Tear down the session so transient invalidations (e.g., sleep/wake
+                // `kVTInvalidSessionErr`) recreate cleanly on the next IDR frame.
+                self.teardown_session();
                 return Err(PodraError::Transport {
                     message: format!(
                         "VTDecompressionSessionDecodeFrame failed (OSStatus {decode_status})"
                     ),
                 });
             }
-            if let Some(cb_err) = slot.error {
-                self.awaiting_idr = true;
+            if let Some(cb_err) = self.output_slot.error.take() {
+                self.teardown_session();
                 return Err(PodraError::Transport {
                     message: format!("VideoToolbox decode callback error (OSStatus {cb_err})"),
                 });
             }
-            if slot.frame.is_some() {
+            let frame = self.output_slot.frame.take();
+            if frame.is_some() {
                 self.awaiting_idr = false;
             }
-            Ok(slot.frame)
+            Ok(frame)
         }
     }
 

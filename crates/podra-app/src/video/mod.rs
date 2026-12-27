@@ -147,6 +147,12 @@ pub enum InputEvent {
         screen_width: u32,
         screen_height: u32,
     },
+    Tap {
+        x_norm: f32,
+        y_norm: f32,
+        screen_width: u32,
+        screen_height: u32,
+    },
     Swipe {
         x1_norm: f32,
         y1_norm: f32,

@@ -1054,7 +1054,7 @@ impl PodraWorkstation {
         let (screen_width, screen_height) = self.device_screen_dimensions(&device_id);
         let dist = (x2_norm - drag.x_norm).hypot(y2_norm - drag.y_norm);
         let event = if dist < 0.025 {
-            InputEvent::TouchDown {
+            InputEvent::Tap {
                 x_norm: x2_norm,
                 y_norm: y2_norm,
                 screen_width,

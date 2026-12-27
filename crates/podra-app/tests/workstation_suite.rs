@@ -217,6 +217,19 @@ fn scrcpy_wire_packet_encoding_and_zero_jdk_server_args() {
     assert_eq!(x, 540);
     assert_eq!(y, 600);
 
+    // Tap -> 2 packets (ACTION_DOWN + ACTION_UP), 32 bytes each (#9).
+    let tap_pkts = encode_scrcpy_control_packet(&InputEvent::Tap {
+        x_norm: 0.5,
+        y_norm: 0.25,
+        screen_width: 540,
+        screen_height: 1200,
+    });
+    assert_eq!(tap_pkts.len(), 2);
+    assert_eq!(tap_pkts[0].len(), 32);
+    assert_eq!(tap_pkts[0][1], 0); // ACTION_DOWN
+    assert_eq!(tap_pkts[1].len(), 32);
+    assert_eq!(tap_pkts[1][1], 1); // ACTION_UP
+
     // KeyPress -> 2 packets (ACTION_DOWN + ACTION_UP), 14 bytes each.
     let key_pkts = encode_scrcpy_control_packet(&InputEvent::KeyPress { android_keycode: 4 });
     assert_eq!(key_pkts.len(), 2);
