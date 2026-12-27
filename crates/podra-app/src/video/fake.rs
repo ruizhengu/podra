@@ -6,8 +6,8 @@ use podra_core::PodraError;
 use tokio::sync::watch;
 
 use crate::video::{
-    FrameSource, FrameStreamHandle, InputEvent, QualityTier, StreamId, StreamTarget, VideoFrame,
-    lock_unpoisoned,
+    FrameSource, FrameStreamHandle, InputEvent, PixelFormat, QualityTier, StreamId, StreamTarget,
+    VideoFrame, lock_unpoisoned,
 };
 
 struct FakeStreamEntry {
@@ -51,6 +51,7 @@ impl FakeFrameSource {
             height,
             native_width: width,
             native_height: height,
+            format: PixelFormat::Rgba8,
             rgba,
         }));
         Ok(seq)
@@ -91,6 +92,7 @@ impl FrameSource for FakeFrameSource {
             height,
             native_width: width,
             native_height: height,
+            format: PixelFormat::Rgba8,
             rgba: render_synthetic_phone_rgba(width, height, 1),
         }));
 

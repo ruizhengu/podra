@@ -1,5 +1,7 @@
 mod fake;
+pub mod h264;
 mod scrcpy;
+pub mod videotoolbox;
 
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -99,6 +101,13 @@ impl QualityTier {
     }
 }
 
+/// Pixel channel layout stored inside [`VideoFrame::rgba`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PixelFormat {
+    Rgba8,
+    Bgra8,
+}
+
 /// Decoded video frame delivered through the latest-frame mailbox.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VideoFrame {
@@ -111,7 +120,9 @@ pub struct VideoFrame {
     pub native_width: u32,
     /// Native Android display height in physical pixels (used for ADB/scrcpy input scaling).
     pub native_height: u32,
-    /// Tightly packed RGBA8 pixel data (`width * height * 4` bytes).
+    /// Pixel layout of [`Self::rgba`]. `Bgra8` (from VideoToolbox) avoids CPU channel swizzling.
+    pub format: PixelFormat,
+    /// Tightly packed 32-bit pixel data (`width * height * 4` bytes).
     pub rgba: Arc<[u8]>,
 }
 
@@ -153,9 +164,11 @@ pub enum InputEvent {
     },
 }
 
-/// Converts a decoded RGBA8 [`VideoFrame`] into a GPUI [`RenderImage`] (BGRA pixel order).
+/// Converts a decoded [`VideoFrame`] into a GPUI [`RenderImage`] (BGRA pixel order).
 ///
-/// Returns `None` if dimensions are zero or `frame.rgba.len() != width * height * 4`.
+/// When `frame.format == PixelFormat::Bgra8` (Apple VideoToolbox output), wraps the bytes directly
+/// with zero per-pixel channel swizzling. Returns `None` if dimensions are zero or
+/// `frame.rgba.len() != width * height * 4`.
 #[must_use]
 pub fn rgba_frame_to_render_image(frame: &VideoFrame) -> Option<Arc<RenderImage>> {
     if frame.width == 0 || frame.height == 0 {
@@ -169,14 +182,20 @@ pub fn rgba_frame_to_render_image(frame: &VideoFrame) -> Option<Arc<RenderImage>
         return None;
     }
 
-    let mut bgra = Vec::with_capacity(expected_len);
-    let (chunks, _) = frame.rgba.as_chunks::<4>();
-    for px in chunks {
-        bgra.push(px[2]); // B
-        bgra.push(px[1]); // G
-        bgra.push(px[0]); // R
-        bgra.push(px[3]); // A
-    }
+    let bgra = match frame.format {
+        PixelFormat::Bgra8 => frame.rgba.to_vec(),
+        PixelFormat::Rgba8 => {
+            let mut out = Vec::with_capacity(expected_len);
+            let (chunks, _) = frame.rgba.as_chunks::<4>();
+            for px in chunks {
+                out.push(px[2]); // B
+                out.push(px[1]); // G
+                out.push(px[0]); // R
+                out.push(px[3]); // A
+            }
+            out
+        }
+    };
     let buf = RgbaImage::from_raw(frame.width, frame.height, bgra)?;
     Some(Arc::new(RenderImage::new(smallvec![ImageFrame::new(buf)])))
 }
