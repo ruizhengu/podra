@@ -161,6 +161,7 @@ fn main() {
                             frame_source: video_for_win,
                             agent_runtime: agent_for_win,
                             rt: rt_for_win,
+                            demo_mode,
                             initial_store: store_for_win,
                             socket_label: label_for_win.into(),
                             custom_socket: socket_for_win,

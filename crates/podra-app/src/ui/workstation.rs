@@ -1,13 +1,17 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Instant;
 
 use gpui::{
-    AnyElement, Context, Entity, IntoElement, MouseButton, PathPromptOptions, SharedString, Window,
-    div, prelude::*, px,
+    Bounds, Context, Entity, FocusHandle, IntoElement, KeyDownEvent, MouseButton,
+    PathPromptOptions, Pixels, Point, RenderImage, SharedString, Window, div, prelude::*, px,
 };
 use podra_core::{
-    AgentIdentity, DeviceId, DeviceKind, DeviceOp, DeviceSnapshot, DeviceSpec, DeviceState,
-    FleetControl, SnapshotOp, Target,
+    AgentIdentity, BootstrapProgress, DeviceId, DeviceOp, DeviceSpec, DeviceState, EulaConsent,
+    FleetControl, SdkBootstrap, SdkSpec, SnapshotOp, Target,
 };
 
 use crate::agent::{
@@ -20,16 +24,54 @@ use crate::mcp_config::{
 use crate::store::AppStore;
 use crate::ui::prompt_input::{PromptInput, PromptSubmitted};
 use crate::ui::theme::{
-    AMBER_DOT, AMBER_RING, AMBER_TEXT, BG_CANVAS, BG_CHROME, BG_PILL, BG_SCREEN_RECESS,
-    BORDER_BEZEL, BORDER_HAIRLINE, BTN_PRIMARY_BG, BTN_PRIMARY_FG, EMERALD_DOT, ERROR_TEXT,
+    AMBER_DOT, BG_CANVAS, BG_CHROME, BORDER_HAIRLINE, BTN_PRIMARY_BG, BTN_PRIMARY_FG, EMERALD_DOT,
     TEXT_MUTED, TEXT_PRIMARY, TEXT_SUBTLE, color,
 };
-use crate::video::{FrameSource, InputEvent, QualityTier, StreamId, StreamTarget};
+use crate::video::{
+    FrameSource, InputEvent, QualityTier, ScreenRect, StreamId, StreamTarget,
+    map_contained_screen_point, rgba_frame_to_render_image,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum AddAgentTab {
     NewSession,
     ExternalIde,
+}
+
+#[derive(Clone)]
+pub(super) struct DeviceFrameState {
+    pub image: Arc<RenderImage>,
+    pub width: u32,
+    pub height: u32,
+    pub native_width: u32,
+    pub native_height: u32,
+}
+
+enum StreamSlot {
+    Pending {
+        token: u64,
+        desired_quality: QualityTier,
+    },
+    Active {
+        stream_id: StreamId,
+        quality: QualityTier,
+        watcher_abort: tokio::task::AbortHandle,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum SdkSetupState {
+    Ready,
+    Missing { summary: String },
+    Installing { stage: String },
+    Failed { message: String },
+}
+
+struct ActiveDrag {
+    device_id: DeviceId,
+    x_norm: f32,
+    y_norm: f32,
+    started_at: Instant,
 }
 
 /// Main native macOS GPUI Workstation view implementing `.stitch/DESIGN.md`.
@@ -41,11 +83,19 @@ pub struct PodraWorkstation {
     frame_source: Arc<dyn FrameSource>,
     agent_runtime: Arc<dyn AgentRuntime>,
     rt: tokio::runtime::Handle,
+    demo_mode: bool,
     pub(super) store: AppStore,
     socket_label: SharedString,
     custom_socket: Option<PathBuf>,
-    streams: std::collections::HashMap<DeviceId, (StreamId, QualityTier)>,
-    dark_mode_state: std::collections::HashMap<DeviceId, bool>,
+    streams: HashMap<DeviceId, StreamSlot>,
+    input_txs: HashMap<DeviceId, tokio::sync::mpsc::UnboundedSender<(StreamId, InputEvent)>>,
+    pub(super) device_frames: HashMap<DeviceId, DeviceFrameState>,
+    stale_images: Vec<Arc<RenderImage>>,
+    pub(super) screen_bounds: Rc<RefCell<HashMap<DeviceId, Bounds<Pixels>>>>,
+    active_drag: Option<ActiveDrag>,
+    pub(super) device_focus: FocusHandle,
+    pub(super) sdk_state: SdkSetupState,
+    dark_mode_state: HashMap<DeviceId, bool>,
     pub(super) add_agent_open: bool,
     pub(super) add_agent_tab: AddAgentTab,
     pub(super) selected_runtime: AgentRuntimeKind,
@@ -54,6 +104,7 @@ pub struct PodraWorkstation {
     pub(super) mcp_clients: Vec<McpClientStatus>,
     pub(super) prompt_input: Entity<PromptInput>,
     next_session_num: usize,
+    next_stream_token: u64,
 }
 
 /// Injected runtime seams and initial state for [`PodraWorkstation`].
@@ -62,6 +113,7 @@ pub struct WorkstationDeps {
     pub frame_source: Arc<dyn FrameSource>,
     pub agent_runtime: Arc<dyn AgentRuntime>,
     pub rt: tokio::runtime::Handle,
+    pub demo_mode: bool,
     pub initial_store: AppStore,
     pub socket_label: SharedString,
     pub custom_socket: Option<PathBuf>,
@@ -84,11 +136,19 @@ impl PodraWorkstation {
             frame_source: deps.frame_source,
             agent_runtime: deps.agent_runtime,
             rt: deps.rt,
+            demo_mode: deps.demo_mode,
             store: deps.initial_store,
             socket_label: deps.socket_label,
             custom_socket: deps.custom_socket,
-            streams: std::collections::HashMap::new(),
-            dark_mode_state: std::collections::HashMap::new(),
+            streams: HashMap::new(),
+            input_txs: HashMap::new(),
+            device_frames: HashMap::new(),
+            stale_images: Vec::new(),
+            screen_bounds: Rc::new(RefCell::new(HashMap::new())),
+            active_drag: None,
+            device_focus: cx.focus_handle(),
+            sdk_state: SdkSetupState::Ready,
+            dark_mode_state: HashMap::new(),
             add_agent_open: false,
             add_agent_tab: AddAgentTab::NewSession,
             selected_runtime: AgentRuntimeKind::GeminiCli,
@@ -97,6 +157,7 @@ impl PodraWorkstation {
             mcp_clients: Vec::new(),
             prompt_input,
             next_session_num: 1,
+            next_stream_token: 1,
         }
     }
 
@@ -125,71 +186,373 @@ impl PodraWorkstation {
         .detach();
     }
 
-    /// Reconciles active [`FrameSource`] streams with `self.store.devices` asynchronously so the
-    /// GPUI main thread never blocks on I/O: attaches new devices, detaches removed ones, and
-    /// switches quality tiers on Human Takeover focus changes.
+    /// Reconciles active [`FrameSource`] streams with visible `wall_devices()` asynchronously so
+    /// the GPUI main thread never blocks on I/O: skips Idle USB pills, prevents overlapping
+    /// attachments via a `Pending` slot, detaches removed/ineligible devices, and updates quality
+    /// tiers on Human Takeover focus changes.
     fn sync_streams(&mut self, cx: &mut Context<Self>) {
+        let wall_devices: Vec<podra_core::DeviceSnapshot> =
+            self.store.wall_devices().into_iter().cloned().collect();
         let active_ids: std::collections::HashSet<DeviceId> =
-            self.store.devices.iter().map(|d| d.id.clone()).collect();
+            wall_devices.iter().map(|d| d.id.clone()).collect();
 
-        // Detach streams for removed devices.
-        let stale: Vec<(DeviceId, StreamId)> = self
+        // Detach streams for removed or no-longer-visible devices (e.g., Idle USB pills).
+        let stale_ids: Vec<DeviceId> = self
             .streams
-            .iter()
-            .filter(|(id, _)| !active_ids.contains(*id))
-            .map(|(id, (sid, _))| (id.clone(), sid.clone()))
+            .keys()
+            .filter(|id| !active_ids.contains(*id))
+            .cloned()
             .collect();
-        for (dev_id, stream_id) in stale {
-            self.streams.remove(&dev_id);
+        for dev_id in stale_ids {
+            if let Some(StreamSlot::Active {
+                stream_id,
+                watcher_abort,
+                ..
+            }) = self.streams.remove(&dev_id)
+            {
+                watcher_abort.abort();
+                let frame_source = Arc::clone(&self.frame_source);
+                self.rt.spawn(async move {
+                    let _ = frame_source.detach(&stream_id).await;
+                });
+            }
+            self.input_txs.remove(&dev_id);
+            if let Some(old) = self.device_frames.remove(&dev_id) {
+                self.stale_images.push(old.image);
+            }
+            self.screen_bounds.borrow_mut().remove(&dev_id);
             self.dark_mode_state.remove(&dev_id);
-            let frame_source = Arc::clone(&self.frame_source);
-            self.rt.spawn(async move {
-                let _ = frame_source.detach(&stream_id).await;
-            });
         }
 
-        // Attach streams for newly added devices and update quality tiers on takeover.
-        for dev in &self.store.devices {
+        // Attach streams for newly visible wall devices and update quality tiers on takeover.
+        for dev in &wall_devices {
             let desired_quality = if matches!(dev.state, DeviceState::HumanTakeover { .. }) {
                 QualityTier::Focus1080p60
             } else {
                 QualityTier::Grid540p15
             };
 
-            if let Some((stream_id, current_quality)) = self.streams.get_mut(&dev.id) {
-                if *current_quality != desired_quality {
-                    *current_quality = desired_quality;
-                    let sid = stream_id.clone();
-                    let frame_source = Arc::clone(&self.frame_source);
-                    self.rt.spawn(async move {
-                        let _ = frame_source.set_quality(&sid, desired_quality).await;
-                    });
+            match self.streams.get_mut(&dev.id) {
+                Some(StreamSlot::Pending {
+                    desired_quality: pending_q,
+                    ..
+                }) => {
+                    *pending_q = desired_quality;
+                    continue;
                 }
-                continue;
+                Some(StreamSlot::Active {
+                    stream_id,
+                    quality: current_quality,
+                    ..
+                }) => {
+                    if *current_quality != desired_quality {
+                        *current_quality = desired_quality;
+                        let sid = stream_id.clone();
+                        let frame_source = Arc::clone(&self.frame_source);
+                        self.rt.spawn(async move {
+                            let _ = frame_source.set_quality(&sid, desired_quality).await;
+                        });
+                    }
+                    continue;
+                }
+                None => {}
             }
+
+            // Reserve slot with a unique generation token so remove + re-add before attach
+            // resolves can never let a stale attach commit into the new slot.
+            let pending_token = self.next_stream_token;
+            self.next_stream_token = self.next_stream_token.wrapping_add(1);
+            self.streams.insert(
+                dev.id.clone(),
+                StreamSlot::Pending {
+                    token: pending_token,
+                    desired_quality,
+                },
+            );
 
             let target = StreamTarget::from_snapshot(dev);
             let dev_id = dev.id.clone();
             let frame_source = Arc::clone(&self.frame_source);
             let rt = self.rt.clone();
             cx.spawn(async move |this, cx| {
+                let frame_source_for_attach = Arc::clone(&frame_source);
                 let res = rt
-                    .spawn(async move { frame_source.attach(target, desired_quality).await })
+                    .spawn(async move {
+                        frame_source_for_attach
+                            .attach(target, desired_quality)
+                            .await
+                    })
                     .await;
-                if let Ok(Ok(handle)) = res {
-                    let _ = this.update(cx, |view, _cx| {
-                        view.streams
-                            .insert(dev_id, (handle.stream_id, desired_quality));
+                let Ok(Ok(handle)) = res else {
+                    let _ = this.update(cx, |view, _| {
+                        if matches!(
+                            view.streams.get(&dev_id),
+                            Some(StreamSlot::Pending { token, .. }) if *token == pending_token
+                        ) {
+                            view.streams.remove(&dev_id);
+                        }
                     });
+                    return;
+                };
+
+                let stream_id = handle.stream_id.clone();
+                let mut watch_rx = handle.frames;
+                // Single-slot latest-frame watch mailbox preserves backpressure even when the
+                // GPUI window is minimized or occluded.
+                let (frame_tx, mut frame_rx) =
+                    tokio::sync::watch::channel::<Option<DeviceFrameState>>(None);
+
+                // Single Tokio bridge task owns `watch_rx` so aborting it on Drop or detach
+                // immediately releases the receiver even while blocked on `changed().await`.
+                let bridge_rt = rt.clone();
+                let bridge_handle = rt.spawn(async move {
+                    let mut next_frame = watch_rx.borrow().clone();
+                    loop {
+                        if let Some(frame) = next_frame.take() {
+                            let width = frame.width;
+                            let height = frame.height;
+                            let native_width = frame.native_width;
+                            let native_height = frame.native_height;
+                            let converted = bridge_rt
+                                .spawn_blocking(move || rgba_frame_to_render_image(&frame))
+                                .await
+                                .ok()
+                                .flatten();
+                            if let Some(image) = converted
+                                && frame_tx
+                                    .send(Some(DeviceFrameState {
+                                        image,
+                                        width,
+                                        height,
+                                        native_width,
+                                        native_height,
+                                    }))
+                                    .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        if watch_rx.changed().await.is_err() {
+                            break;
+                        }
+                        next_frame = watch_rx.borrow().clone();
+                    }
+                });
+                let watcher_abort = bridge_handle.abort_handle();
+
+                // Commit only if this device still holds the matching `Pending` token.
+                let mut post_attach_quality = None;
+                let committed = this.update(cx, |view, _| match view.streams.get(&dev_id) {
+                    Some(StreamSlot::Pending {
+                        token,
+                        desired_quality: latest_q,
+                    }) if *token == pending_token => {
+                        if *latest_q != desired_quality {
+                            post_attach_quality = Some(*latest_q);
+                        }
+                        view.streams.insert(
+                            dev_id.clone(),
+                            StreamSlot::Active {
+                                stream_id: stream_id.clone(),
+                                quality: *latest_q,
+                                watcher_abort: watcher_abort.clone(),
+                            },
+                        );
+                        true
+                    }
+                    _ => false,
+                });
+                if !matches!(committed, Ok(true)) {
+                    watcher_abort.abort();
+                    let _ = rt
+                        .spawn(async move { frame_source.detach(&stream_id).await })
+                        .await;
+                    return;
+                }
+                if let Some(latest_q) = post_attach_quality {
+                    let sid = stream_id.clone();
+                    let fs = Arc::clone(&frame_source);
+                    rt.spawn(async move {
+                        let _ = fs.set_quality(&sid, latest_q).await;
+                    });
+                }
+
+                // Pump latest converted RenderImage onto the GPUI thread, verifying ownership.
+                let mut pending_frame = frame_rx.borrow_and_update().clone();
+                loop {
+                    if let Some(frame_state) = pending_frame.take() {
+                        let updated = this.update(cx, |view, cx| {
+                            let still_owner = matches!(
+                                view.streams.get(&dev_id),
+                                Some(StreamSlot::Active {
+                                    stream_id: active_sid,
+                                    ..
+                                }) if active_sid == &stream_id
+                            );
+                            if !still_owner {
+                                view.stale_images.push(frame_state.image);
+                                return false;
+                            }
+                            if let Some(prev) =
+                                view.device_frames.insert(dev_id.clone(), frame_state)
+                            {
+                                view.stale_images.push(prev.image);
+                            }
+                            cx.notify();
+                            true
+                        });
+                        if !matches!(updated, Ok(true)) {
+                            watcher_abort.abort();
+                            let _ = rt
+                                .spawn(async move { frame_source.detach(&stream_id).await })
+                                .await;
+                            break;
+                        }
+                    }
+
+                    let next = rt
+                        .spawn(async move {
+                            let changed = frame_rx.changed().await;
+                            let latest = if changed.is_ok() {
+                                frame_rx.borrow_and_update().clone()
+                            } else {
+                                None
+                            };
+                            (frame_rx, changed.is_ok(), latest)
+                        })
+                        .await;
+                    let Ok((returned_rx, true, latest)) = next else {
+                        break;
+                    };
+                    frame_rx = returned_rx;
+                    pending_frame = latest;
                 }
             })
             .detach();
         }
     }
 
+    fn refresh_sdk_status_async(&mut self, cx: &mut Context<Self>) {
+        if self.demo_mode {
+            self.sdk_state = SdkSetupState::Ready;
+            return;
+        }
+        let rt = self.rt.clone();
+        cx.spawn(async move |this, cx| {
+            let result = rt
+                .spawn_blocking(|| {
+                    let report = SdkBootstrap::with_reqwest().doctor();
+                    let spec = SdkSpec::default();
+                    let binaries_ok =
+                        report.adb_binary.is_some() && report.emulator_binary.is_some();
+                    let avd_and_image_ok = has_podra_avd_and_system_image(
+                        report.effective_sdk_root.as_deref(),
+                        &spec,
+                    );
+                    (report, spec, binaries_ok, avd_and_image_ok)
+                })
+                .await;
+            if let Ok((report, spec, binaries_ok, avd_and_image_ok)) = result {
+                let next_state = if binaries_ok && avd_and_image_ok {
+                    SdkSetupState::Ready
+                } else {
+                    let summary = if !binaries_ok {
+                        if report.issues.is_empty() {
+                            "No Android SDK (adb + emulator) detected on this machine.".to_owned()
+                        } else {
+                            report.issues.join(" · ")
+                        }
+                    } else {
+                        format!(
+                            "Android SDK binaries found, but Podra AVD `{}` or API {} system image is not installed yet.",
+                            spec.avd_name, spec.api_level
+                        )
+                    };
+                    SdkSetupState::Missing { summary }
+                };
+                let _ = this.update(cx, |view, cx| {
+                    if !matches!(view.sdk_state, SdkSetupState::Installing { .. }) {
+                        view.sdk_state = next_state;
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn on_setup_android_sdk(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.sdk_state, SdkSetupState::Installing { .. }) {
+            return;
+        }
+        self.sdk_state = SdkSetupState::Installing {
+            stage: "Checking existing Android SDK…".to_owned(),
+        };
+        cx.notify();
+
+        let rt = self.rt.clone();
+        cx.spawn(async move |this, cx| {
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<BootstrapProgress>(32);
+            let mut bootstrap_handle = rt.spawn(async move {
+                SdkBootstrap::with_reqwest()
+                    .ensure_ready(SdkSpec::default(), EulaConsent::AcceptCurrent, tx)
+                    .await
+            });
+
+            loop {
+                let next = rt
+                    .spawn(async move {
+                        let ev = rx.recv().await;
+                        (rx, ev)
+                    })
+                    .await;
+                let Ok((returned_rx, Some(progress))) = next else {
+                    break;
+                };
+                rx = returned_rx;
+                let stage = format_bootstrap_progress(&progress);
+                let ok = this.update(cx, |view, cx| {
+                    view.sdk_state = SdkSetupState::Installing { stage };
+                    cx.notify();
+                });
+                if ok.is_err() {
+                    bootstrap_handle.abort();
+                    return;
+                }
+            }
+
+            let res = (&mut bootstrap_handle).await;
+            let _ = this.update(cx, |view, cx| {
+                match res {
+                    Ok(Ok(ready)) => {
+                        view.sdk_state = SdkSetupState::Ready;
+                        view.store.status_banner = Some(format!(
+                            "Android SDK ready ({}, AVD `{}`)",
+                            ready.sdk_root.display(),
+                            ready.avd_name
+                        ));
+                    }
+                    Ok(Err(err)) => {
+                        view.sdk_state = SdkSetupState::Failed {
+                            message: err.to_string(),
+                        };
+                    }
+                    Err(err) => {
+                        view.sdk_state = SdkSetupState::Failed {
+                            message: format!("SDK bootstrap task interrupted: {err}"),
+                        };
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub fn start_event_loop(&mut self, cx: &mut Context<Self>) {
         self.sync_streams(cx);
         self.refresh_mcp_clients_async(cx);
+        self.refresh_sdk_status_async(cx);
 
         let fleet = Arc::clone(&self.fleet);
         let rt = self.rt.clone();
@@ -295,14 +658,14 @@ impl PodraWorkstation {
         .detach();
     }
 
-    fn on_add_device(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn on_add_device(&mut self, cx: &mut Context<Self>) {
         self.run_fleet_action(cx, None, move |fleet| async move {
             fleet.spawn_idle_device(DeviceSpec::default()).await?;
             Ok(())
         });
     }
 
-    fn on_stop_idle_device(&mut self, device_id: DeviceId, cx: &mut Context<Self>) {
+    pub(super) fn on_stop_idle_device(&mut self, device_id: DeviceId, cx: &mut Context<Self>) {
         self.run_fleet_action(cx, None, move |fleet| async move {
             fleet.stop_idle_device(&device_id).await
         });
@@ -569,7 +932,7 @@ impl PodraWorkstation {
         });
     }
 
-    fn on_toggle_dark_mode(&mut self, device_id: DeviceId, cx: &mut Context<Self>) {
+    pub(super) fn on_toggle_dark_mode(&mut self, device_id: DeviceId, cx: &mut Context<Self>) {
         let next_dark = !self
             .dark_mode_state
             .get(&device_id)
@@ -599,7 +962,7 @@ impl PodraWorkstation {
         });
     }
 
-    fn on_bind_usb(&mut self, device_id: DeviceId, cx: &mut Context<Self>) {
+    pub(super) fn on_bind_usb(&mut self, device_id: DeviceId, cx: &mut Context<Self>) {
         let agent_num = self.store.agents.len() + 1;
         self.run_fleet_action(cx, None, move |fleet| async move {
             let agent = AgentIdentity::new(format!("Agent {agent_num}")).with_worktree("usb-debug");
@@ -608,24 +971,176 @@ impl PodraWorkstation {
         });
     }
 
-    fn on_screen_tap(&mut self, device_id: DeviceId, x_norm: f32, y_norm: f32) {
-        if let Some((stream_id, _)) = self.streams.get(&device_id) {
-            let stream_id = stream_id.clone();
+    fn can_direct_input(&self, device_id: &DeviceId) -> bool {
+        self.store
+            .devices
+            .iter()
+            .find(|d| &d.id == device_id)
+            .is_some_and(|d| {
+                matches!(
+                    d.state,
+                    DeviceState::Idle | DeviceState::HumanTakeover { .. }
+                )
+            })
+    }
+
+    fn device_screen_dimensions(&self, device_id: &DeviceId) -> (u32, u32) {
+        self.device_frames
+            .get(device_id)
+            .map_or((1080, 2400), |f| (f.native_width, f.native_height))
+    }
+
+    fn map_pointer_to_device(
+        &self,
+        device_id: &DeviceId,
+        pos: Point<Pixels>,
+        clamp_outside: bool,
+    ) -> Option<(f32, f32)> {
+        let bounds = self.screen_bounds.borrow().get(device_id).copied()?;
+        let frame = self.device_frames.get(device_id)?;
+        map_contained_screen_point(
+            f32::from(pos.x),
+            f32::from(pos.y),
+            ScreenRect {
+                x: f32::from(bounds.origin.x),
+                y: f32::from(bounds.origin.y),
+                width: f32::from(bounds.size.width),
+                height: f32::from(bounds.size.height),
+            },
+            (frame.width, frame.height),
+            clamp_outside,
+        )
+    }
+
+    pub(super) fn on_device_mouse_down(
+        &mut self,
+        device_id: DeviceId,
+        pos: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.store.selected_device = Some(device_id.clone());
+        self.device_focus.focus(window, cx);
+        if self.can_direct_input(&device_id)
+            && let Some((x_norm, y_norm)) = self.map_pointer_to_device(&device_id, pos, false)
+        {
+            self.active_drag = Some(ActiveDrag {
+                device_id,
+                x_norm,
+                y_norm,
+                started_at: Instant::now(),
+            });
+        } else {
+            self.active_drag = None;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn on_device_mouse_up(
+        &mut self,
+        device_id: DeviceId,
+        pos: Point<Pixels>,
+        _cx: &mut Context<Self>,
+    ) {
+        let Some(drag) = self.active_drag.take() else {
+            return;
+        };
+        if drag.device_id != device_id || !self.can_direct_input(&device_id) {
+            return;
+        }
+        let Some((x2_norm, y2_norm)) = self.map_pointer_to_device(&device_id, pos, true) else {
+            return;
+        };
+        let (screen_width, screen_height) = self.device_screen_dimensions(&device_id);
+        let dist = (x2_norm - drag.x_norm).hypot(y2_norm - drag.y_norm);
+        let event = if dist < 0.025 {
+            InputEvent::TouchDown {
+                x_norm: x2_norm,
+                y_norm: y2_norm,
+                screen_width,
+                screen_height,
+            }
+        } else {
+            let elapsed_ms = u32::try_from(drag.started_at.elapsed().as_millis()).unwrap_or(300);
+            InputEvent::Swipe {
+                x1_norm: drag.x_norm,
+                y1_norm: drag.y_norm,
+                x2_norm,
+                y2_norm,
+                duration_ms: elapsed_ms.clamp(100, 800),
+                screen_width,
+                screen_height,
+            }
+        };
+        self.dispatch_device_input(&device_id, event);
+    }
+
+    pub(super) fn on_device_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        let Some(device_id) = self.store.selected_device.clone() else {
+            return;
+        };
+        if !self.can_direct_input(&device_id) {
+            return;
+        }
+        let ks = &event.keystroke;
+        if ks.modifiers.control || ks.modifiers.platform {
+            return;
+        }
+        let input = match ks.key.as_str() {
+            "enter" => Some(InputEvent::KeyPress {
+                android_keycode: 66,
+            }),
+            "backspace" => Some(InputEvent::KeyPress {
+                android_keycode: 67,
+            }),
+            "escape" => Some(InputEvent::KeyPress { android_keycode: 4 }),
+            "tab" => Some(InputEvent::KeyPress {
+                android_keycode: 61,
+            }),
+            "up" => Some(InputEvent::KeyPress {
+                android_keycode: 19,
+            }),
+            "down" => Some(InputEvent::KeyPress {
+                android_keycode: 20,
+            }),
+            "left" => Some(InputEvent::KeyPress {
+                android_keycode: 21,
+            }),
+            "right" => Some(InputEvent::KeyPress {
+                android_keycode: 22,
+            }),
+            _ => ks
+                .key_char
+                .as_ref()
+                .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+                .map(|s| InputEvent::Text { text: s.clone() }),
+        };
+        if let Some(ev) = input {
+            self.dispatch_device_input(&device_id, ev);
+        }
+    }
+
+    fn dispatch_device_input(&mut self, device_id: &DeviceId, event: InputEvent) {
+        let Some(StreamSlot::Active { stream_id, .. }) = self.streams.get(device_id) else {
+            return;
+        };
+        let stream_id = stream_id.clone();
+        let tx = self.input_txs.entry(device_id.clone()).or_insert_with(|| {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(StreamId, InputEvent)>();
             let frame_source = Arc::clone(&self.frame_source);
             self.rt.spawn(async move {
-                let _ = frame_source
-                    .send_input(
-                        &stream_id,
-                        InputEvent::TouchDown {
-                            x_norm,
-                            y_norm,
-                            screen_width: 1080,
-                            screen_height: 2400,
-                        },
-                    )
-                    .await;
+                while let Some((sid, ev)) = rx.recv().await {
+                    let _ = frame_source.send_input(&sid, ev).await;
+                }
             });
-        }
+            tx
+        });
+        let _ = tx.send((stream_id, event));
     }
 
     fn render_titlebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -693,375 +1208,96 @@ impl PodraWorkstation {
                     ),
             )
     }
+}
 
-    fn render_device_wall(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let wall_devices = self.store.wall_devices();
-        let idle_usb = self.store.idle_usb_devices();
-        let takeover_active_id = self.store.active_takeover_device().cloned();
-
-        let tiles: Vec<AnyElement> = wall_devices
-            .into_iter()
-            .map(|dev| {
-                let dimmed = takeover_active_id
-                    .as_ref()
-                    .is_some_and(|tid| tid != &dev.id);
-                self.render_device_tile(dev, dimmed, cx).into_any_element()
-            })
-            .collect();
-
-        let usb_pills: Vec<AnyElement> = idle_usb
-            .into_iter()
-            .map(|usb| {
-                let id = usb.id.clone();
-                div()
-                    .px_3()
-                    .py_1()
-                    .rounded(px(6.0))
-                    .bg(color(BG_PILL))
-                    .border_1()
-                    .border_color(color(BORDER_HAIRLINE))
-                    .text_size(px(12.0))
-                    .text_color(color(TEXT_MUTED))
-                    .cursor_pointer()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |view, _, _, cx| view.on_bind_usb(id.clone(), cx)),
-                    )
-                    .child(format!("USB · {} (Free — click to assign)", usb.name))
-                    .into_any_element()
-            })
-            .collect();
-
-        div()
-            .flex_1()
-            .h_full()
-            .bg(color(BG_CANVAS))
-            .flex()
-            .flex_col()
-            .justify_between()
-            .p_6()
-            .child(
-                div()
-                    .flex_1()
-                    .w_full()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_center()
-                    .gap_8()
-                    .when(tiles.is_empty(), |this| {
-                        this.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .items_center()
-                                .gap_3()
-                                .child(
-                                    div()
-                                        .text_size(px(14.0))
-                                        .text_color(color(TEXT_PRIMARY))
-                                        .child("No devices running"),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(12.0))
-                                        .text_color(color(TEXT_SUBTLE))
-                                        .child(
-                                            "Add an Android device to inspect directly or let connected agents claim it.",
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .mt_1()
-                                        .px_4()
-                                        .py_2()
-                                        .rounded(px(6.0))
-                                        .bg(color(BTN_PRIMARY_BG))
-                                        .text_color(color(BTN_PRIMARY_FG))
-                                        .text_size(px(12.0))
-                                        .cursor_pointer()
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|view, _, _, cx| view.on_add_device(cx)),
-                                        )
-                                        .child("+ Add Device"),
-                                ),
-                        )
-                    })
-                    .children(tiles),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .pt_3()
-                    .border_t_1()
-                    .border_color(color(BORDER_HAIRLINE))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(div().flex().items_center().gap_2().children(usb_pills))
-                    .child(
-                        div()
-                            .px_3()
-                            .py_1()
-                            .rounded(px(6.0))
-                            .border_1()
-                            .border_color(color(BORDER_HAIRLINE))
-                            .text_size(px(12.0))
-                            .text_color(color(TEXT_SUBTLE))
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|view, _, _, cx| view.on_add_device(cx)),
-                            )
-                            .child("+ Add Device"),
-                    ),
-            )
-    }
-
-    fn render_device_tile(
-        &self,
-        dev: &DeviceSnapshot,
-        dimmed: bool,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let is_takeover = matches!(dev.state, DeviceState::HumanTakeover { .. });
-        let is_selected = self.store.selected_device.as_ref() == Some(&dev.id);
-        let bezel_border = if is_takeover {
-            color(AMBER_RING)
-        } else if is_selected {
-            color(BORDER_BEZEL)
-        } else {
-            color(BORDER_HAIRLINE)
-        };
-
-        let (dot_color, owner_label) = match &dev.state {
-            DeviceState::Idle => (color(TEXT_SUBTLE), "Idle".to_owned()),
-            DeviceState::AgentBound { agent, .. } => (color(EMERALD_DOT), agent.name.clone()),
-            DeviceState::HumanTakeover { .. } => {
-                (color(AMBER_DOT), "Human Control · Direct Input".to_owned())
+impl Drop for PodraWorkstation {
+    fn drop(&mut self) {
+        self.input_txs.clear();
+        for (_, slot) in self.streams.drain() {
+            if let StreamSlot::Active {
+                stream_id,
+                watcher_abort,
+                ..
+            } = slot
+            {
+                watcher_abort.abort();
+                let frame_source = Arc::clone(&self.frame_source);
+                self.rt.spawn(async move {
+                    let _ = frame_source.detach(&stream_id).await;
+                });
             }
-        };
-
-        let tap_device_id = dev.id.clone();
-        let select_device_id = dev.id.clone();
-        let dark_device_id = dev.id.clone();
-        let snap_device_id = dev.id.clone();
-        let stop_device_id = dev.id.clone();
-        let can_stop_idle =
-            matches!(dev.state, DeviceState::Idle) && dev.kind != DeviceKind::AndroidUsb;
-
-        let screen_caption = match &dev.state {
-            DeviceState::HumanTakeover { .. } => "Human Takeover · Direct Input Active".to_owned(),
-            DeviceState::AgentBound { agent, .. } => {
-                format!("{} · {}", agent.name, dev.serial)
-            }
-            DeviceState::Idle => format!("Idle · {}", dev.serial),
-        };
-
-        let tile_width = if is_takeover { px(276.0) } else { px(244.0) };
-        let tile_height = if is_takeover { px(564.0) } else { px(500.0) };
-
-        let mut container = div().flex().flex_col().items_center().gap_2();
-        if dimmed {
-            container = container.opacity(0.62);
         }
+    }
+}
 
-        container
-            // Whisper-quiet single-line header floating above the bezel.
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(color(TEXT_PRIMARY))
-                            .child(dev.name.clone()),
-                    )
-                    .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(dot_color))
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(if is_takeover {
-                                color(AMBER_TEXT)
-                            } else {
-                                color(TEXT_MUTED)
-                            })
-                            .child(owner_label),
-                    ),
-            )
-            // Razor-thin minimalist phone bezel floating directly on #0B0B0D.
-            .child(
-                div()
-                    .w(tile_width)
-                    .h(tile_height)
-                    .p(px(6.0))
-                    .rounded(px(22.0))
-                    .bg(color(BG_CHROME))
-                    .border_1()
-                    .border_color(bezel_border)
-                    .cursor_pointer()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |view, _, _, cx| {
-                            view.store.selected_device = Some(select_device_id.clone());
-                            view.on_screen_tap(tap_device_id.clone(), 0.5, 0.5);
-                            cx.notify();
-                        }),
-                    )
-                    .child(
-                        div()
-                            .size_full()
-                            .rounded(px(16.0))
-                            .bg(color(BG_SCREEN_RECESS))
-                            .flex()
-                            .flex_col()
-                            .justify_between()
-                            .p_4()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .text_size(px(11.0))
-                                            .text_color(color(TEXT_SUBTLE))
-                                            .child(dev.serial.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.0))
-                                            .text_color(color(TEXT_SUBTLE))
-                                            .child(dev.api_level.map_or_else(
-                                                || "Android".to_owned(),
-                                                |api| format!("API {api}"),
-                                            )),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_size(px(12.0))
-                                            .text_color(color(TEXT_PRIMARY))
-                                            .child(screen_caption),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.0))
-                                            .text_color(color(TEXT_SUBTLE))
-                                            .child(if dev.snapshots.is_empty() {
-                                                "snap: default".to_owned()
-                                            } else {
-                                                format!("snaps: {}", dev.snapshots.join(", "))
-                                            }),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .w(px(72.0))
-                                    .h(px(4.0))
-                                    .mx_auto()
-                                    .rounded_full()
-                                    .bg(color(BORDER_BEZEL)),
-                            ),
-                    ),
-            )
-            // Floating low-contrast micro-pill below the focused or taken-over device.
-            .when(is_selected || is_takeover, |this| {
-                this.child(
-                    div()
-                        .mt_1()
-                        .px_2()
-                        .py_1()
-                        .rounded(px(8.0))
-                        .bg(color(BG_PILL))
-                        .border_1()
-                        .border_color(color(BORDER_HAIRLINE))
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .px_2()
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .text_size(px(11.0))
-                                .text_color(color(TEXT_MUTED))
-                                .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |view, _, _, cx| {
-                                        view.on_toggle_dark_mode(dark_device_id.clone(), cx);
-                                    }),
-                                )
-                                .child("Dark"),
-                        )
-                        .child(
-                            div()
-                                .px_2()
-                                .py(px(2.0))
-                                .text_size(px(11.0))
-                                .text_color(color(TEXT_MUTED))
-                                .child("GPS"),
-                        )
-                        .child(
-                            div()
-                                .px_2()
-                                .py(px(2.0))
-                                .text_size(px(11.0))
-                                .text_color(color(TEXT_MUTED))
-                                .child("Logcat"),
-                        )
-                        .child(
-                            div()
-                                .px_2()
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .text_size(px(11.0))
-                                .text_color(color(TEXT_MUTED))
-                                .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |view, _, _, cx| {
-                                        view.on_save_snapshot(snap_device_id.clone(), cx);
-                                    }),
-                                )
-                                .child("Snap"),
-                        )
-                        .when(can_stop_idle, |pill| {
-                            pill.child(
-                                div()
-                                    .px_2()
-                                    .py(px(2.0))
-                                    .rounded(px(4.0))
-                                    .text_size(px(11.0))
-                                    .text_color(color(ERROR_TEXT))
-                                    .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |view, _, _, cx| {
-                                            view.on_stop_idle_device(stop_device_id.clone(), cx);
-                                        }),
-                                    )
-                                    .child("Stop"),
-                            )
-                        }),
-                )
-            })
+fn has_podra_avd_and_system_image(sdk_root: Option<&std::path::Path>, spec: &SdkSpec) -> bool {
+    let Some(root) = sdk_root else {
+        return false;
+    };
+    let sys_img_dir = root
+        .join("system-images")
+        .join(format!("android-{}", spec.api_level))
+        .join(&spec.tag)
+        .join(&spec.abi);
+    let has_sys_img = std::fs::read_dir(&sys_img_dir)
+        .ok()
+        .is_some_and(|mut entries| entries.next().is_some());
+    if !has_sys_img {
+        return false;
+    }
+    let avd_ini = dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".podra")
+        .join("avd")
+        .join(format!("{}.ini", spec.avd_name));
+    avd_ini.is_file()
+}
+
+fn format_bootstrap_progress(progress: &BootstrapProgress) -> String {
+    match progress {
+        BootstrapProgress::CheckingExistingSdk => "Checking existing Android SDK…".to_owned(),
+        BootstrapProgress::AdoptedExistingSdk { sdk_root } => {
+            format!("Adopted existing Android SDK at {}", sdk_root.display())
+        }
+        BootstrapProgress::FetchingManifest { name, .. } => {
+            format!("Fetching {name} manifest…")
+        }
+        BootstrapProgress::DownloadingComponent {
+            component,
+            downloaded_bytes,
+            total_bytes,
+        } => {
+            let mb = *downloaded_bytes as f64 / (1024.0 * 1024.0);
+            if let Some(total) = total_bytes
+                && *total > 0
+            {
+                let pct = ((*downloaded_bytes as f64 / *total as f64) * 100.0).min(100.0);
+                format!("Downloading {component}… {pct:.0}% ({mb:.1} MB)")
+            } else {
+                format!("Downloading {component}… {mb:.1} MB")
+            }
+        }
+        BootstrapProgress::VerifyingChecksum {
+            component,
+            algorithm,
+        } => format!("Verifying {component} ({algorithm})…"),
+        BootstrapProgress::ExtractingComponent { component } => {
+            format!("Extracting {component}…")
+        }
+        BootstrapProgress::SynthesizingAvd { avd_name, .. } => {
+            format!("Synthesizing AVD `{avd_name}`…")
+        }
+        BootstrapProgress::Ready { avd_name, .. } => format!("Ready (AVD `{avd_name}`)"),
     }
 }
 
 impl Render for PodraWorkstation {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Explicitly drop replaced GPU frame textures from the atlas to prevent VRAM leaks.
+        for old_image in self.stale_images.drain(..) {
+            let _ = window.drop_image(old_image);
+        }
+
         div()
             .flex()
             .flex_col()

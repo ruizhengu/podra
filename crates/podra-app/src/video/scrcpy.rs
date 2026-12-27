@@ -1,16 +1,29 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
+use image::ImageFormat;
+use image::imageops::FilterType;
 use podra_core::PodraError;
 use tokio::process::Command;
 use tokio::sync::watch;
+use tokio::task::JoinHandle;
 
 use crate::video::{
     FrameSource, FrameStreamHandle, InputEvent, QualityTier, StreamId, StreamTarget, VideoFrame,
     lock_unpoisoned,
 };
+
+const QUALITY_GRID: u8 = 0;
+const QUALITY_FOCUS: u8 = 1;
+const SCREENCAP_TIMEOUT: Duration = Duration::from_secs(4);
+const INPUT_TIMEOUT: Duration = Duration::from_secs(3);
+const GRID_POLL_INTERVAL: Duration = Duration::from_millis(700);
+const FOCUS_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const ERROR_BACKOFF_INTERVAL: Duration = Duration::from_millis(1000);
 
 const SCRCPY_CONTROL_TYPE_INJECT_KEYCODE: u8 = 0;
 const SCRCPY_CONTROL_TYPE_INJECT_TEXT: u8 = 1;
@@ -51,8 +64,73 @@ fn dirs_fallback_podra_dir() -> PathBuf {
 
 struct ActiveScrcpyStream {
     serial: String,
-    quality: QualityTier,
-    _tx: watch::Sender<Option<VideoFrame>>,
+    quality: Arc<AtomicU8>,
+    pump_task: Option<JoinHandle<()>>,
+}
+
+impl Drop for ActiveScrcpyStream {
+    fn drop(&mut self) {
+        if let Some(handle) = self.pump_task.take() {
+            handle.abort();
+        }
+    }
+}
+
+fn quality_to_u8(quality: QualityTier) -> u8 {
+    match quality {
+        QualityTier::Grid540p15 => QUALITY_GRID,
+        QualityTier::Focus1080p60 => QUALITY_FOCUS,
+    }
+}
+
+fn quality_from_u8(raw: u8) -> QualityTier {
+    match raw {
+        QUALITY_FOCUS => QualityTier::Focus1080p60,
+        _ => QualityTier::Grid540p15,
+    }
+}
+
+fn resolve_adb_binary(configured: &Path) -> PathBuf {
+    if configured.is_file() {
+        return configured.to_path_buf();
+    }
+    for env_key in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
+        if let Some(root) = std::env::var_os(env_key) {
+            let candidate = PathBuf::from(root).join("platform-tools").join("adb");
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join("adb");
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    configured.to_path_buf()
+}
+
+fn decode_png_frame(png_bytes: &[u8], max_size: u32, seq: u64) -> Option<VideoFrame> {
+    let img = image::load_from_memory_with_format(png_bytes, ImageFormat::Png).ok()?;
+    let (native_width, native_height) = (img.width(), img.height());
+    let scaled = if native_width > max_size || native_height > max_size {
+        img.resize(max_size, max_size, FilterType::Triangle)
+    } else {
+        img
+    };
+    let rgba_img = scaled.to_rgba8();
+    let (width, height) = rgba_img.dimensions();
+    Some(VideoFrame {
+        seq,
+        width,
+        height,
+        native_width,
+        native_height,
+        rgba: rgba_img.into_raw().into(),
+    })
 }
 
 /// Production Seam 3 adapter targeting `scrcpy-server` (H.264 + control socket) for both
@@ -140,6 +218,40 @@ pub fn encode_scrcpy_control_packet(event: &InputEvent) -> Vec<Vec<u8>> {
             *screen_height,
             0,
         )],
+        InputEvent::Swipe {
+            x1_norm,
+            y1_norm,
+            x2_norm,
+            y2_norm,
+            screen_width,
+            screen_height,
+            ..
+        } => vec![
+            encode_touch_packet(
+                ANDROID_MOTION_ACTION_DOWN,
+                *x1_norm,
+                *y1_norm,
+                *screen_width,
+                *screen_height,
+                0xFFFF,
+            ),
+            encode_touch_packet(
+                ANDROID_MOTION_ACTION_MOVE,
+                *x2_norm,
+                *y2_norm,
+                *screen_width,
+                *screen_height,
+                0xFFFF,
+            ),
+            encode_touch_packet(
+                ANDROID_MOTION_ACTION_UP,
+                *x2_norm,
+                *y2_norm,
+                *screen_width,
+                *screen_height,
+                0,
+            ),
+        ],
         InputEvent::KeyPress { android_keycode } => vec![
             encode_key_packet(ANDROID_KEY_ACTION_DOWN, *android_keycode),
             encode_key_packet(ANDROID_KEY_ACTION_UP, *android_keycode),
@@ -223,12 +335,70 @@ impl FrameSource for ScrcpyFrameSource {
     ) -> Result<FrameStreamHandle, PodraError> {
         let stream_id = StreamId::generate();
         let (tx, rx) = watch::channel(None);
+        let quality_flag = Arc::new(AtomicU8::new(quality_to_u8(quality)));
+
+        let serial = target.serial.clone();
+        let configured_adb = self.config.adb_bin.clone();
+        let quality_for_task = Arc::clone(&quality_flag);
+
+        let pump_task = tokio::spawn(async move {
+            let mut seq: u64 = 0;
+            loop {
+                if tx.is_closed() {
+                    break;
+                }
+                let current_quality = quality_from_u8(quality_for_task.load(Ordering::Relaxed));
+                let adb_bin = resolve_adb_binary(&configured_adb);
+
+                let cap_result = tokio::time::timeout(
+                    SCREENCAP_TIMEOUT,
+                    Command::new(&adb_bin)
+                        .args(["-s", &serial, "exec-out", "screencap", "-p"])
+                        .kill_on_drop(true)
+                        .output(),
+                )
+                .await;
+
+                let mut captured_ok = false;
+                if let Ok(Ok(out)) = cap_result
+                    && out.status.success()
+                    && !out.stdout.is_empty()
+                {
+                    let max_size = current_quality.max_size();
+                    let next_seq = seq.wrapping_add(1);
+                    let decoded = tokio::task::spawn_blocking(move || {
+                        decode_png_frame(&out.stdout, max_size, next_seq)
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    if let Some(frame) = decoded {
+                        seq = next_seq;
+                        captured_ok = true;
+                        if tx.send(Some(frame)).is_err() {
+                            break;
+                        }
+                    }
+                }
+
+                let sleep_for = if !captured_ok {
+                    ERROR_BACKOFF_INTERVAL
+                } else {
+                    match quality_from_u8(quality_for_task.load(Ordering::Relaxed)) {
+                        QualityTier::Focus1080p60 => FOCUS_POLL_INTERVAL,
+                        QualityTier::Grid540p15 => GRID_POLL_INTERVAL,
+                    }
+                };
+                tokio::time::sleep(sleep_for).await;
+            }
+        });
+
         lock_unpoisoned(&self.streams).insert(
             stream_id.clone(),
             ActiveScrcpyStream {
                 serial: target.serial,
-                quality,
-                _tx: tx,
+                quality: quality_flag,
+                pump_task: Some(pump_task),
             },
         );
         Ok(FrameStreamHandle {
@@ -244,14 +414,14 @@ impl FrameSource for ScrcpyFrameSource {
         stream_id: &StreamId,
         quality: QualityTier,
     ) -> Result<(), PodraError> {
-        let mut guard = lock_unpoisoned(&self.streams);
-        let entry = guard
-            .get_mut(stream_id)
-            .ok_or_else(|| PodraError::Transport {
-                message: format!("unknown scrcpy stream `{stream_id}`"),
-            })?;
-        // Quality change pins the previous frame in `entry._tx` until new stream keyframe decodes.
-        entry.quality = quality;
+        let guard = lock_unpoisoned(&self.streams);
+        let entry = guard.get(stream_id).ok_or_else(|| PodraError::Transport {
+            message: format!("unknown scrcpy stream `{stream_id}`"),
+        })?;
+        // Quality change pins the previous frame in the watch mailbox until the next frame decodes.
+        entry
+            .quality
+            .store(quality_to_u8(quality), Ordering::Relaxed);
         Ok(())
     }
 
@@ -266,8 +436,7 @@ impl FrameSource for ScrcpyFrameSource {
                 })?
         };
 
-        // Always encode packet to validate geometry; dispatch via ADB fallback when direct
-        // control socket isn't open yet.
+        // Always encode packet to validate geometry; dispatch via ADB input command.
         let _packets = encode_scrcpy_control_packet(&event);
         let adb_args: Option<Vec<String>> = match event {
             InputEvent::TouchDown {
@@ -286,6 +455,33 @@ impl FrameSource for ScrcpyFrameSource {
                     "tap".to_owned(),
                     x.to_string(),
                     y.to_string(),
+                ])
+            }
+            InputEvent::Swipe {
+                x1_norm,
+                y1_norm,
+                x2_norm,
+                y2_norm,
+                duration_ms,
+                screen_width,
+                screen_height,
+            } => {
+                let x1 = (x1_norm.clamp(0.0, 1.0) * screen_width as f32).round() as i32;
+                let y1 = (y1_norm.clamp(0.0, 1.0) * screen_height as f32).round() as i32;
+                let x2 = (x2_norm.clamp(0.0, 1.0) * screen_width as f32).round() as i32;
+                let y2 = (y2_norm.clamp(0.0, 1.0) * screen_height as f32).round() as i32;
+                let dur = duration_ms.clamp(50, 2000);
+                Some(vec![
+                    "-s".to_owned(),
+                    serial,
+                    "shell".to_owned(),
+                    "input".to_owned(),
+                    "swipe".to_owned(),
+                    x1.to_string(),
+                    y1.to_string(),
+                    x2.to_string(),
+                    y2.to_string(),
+                    dur.to_string(),
                 ])
             }
             InputEvent::KeyPress { android_keycode } => Some(vec![
@@ -308,14 +504,21 @@ impl FrameSource for ScrcpyFrameSource {
         };
 
         if let Some(args) = adb_args {
-            let out = Command::new(&self.config.adb_bin)
-                .args(&args)
-                .kill_on_drop(true)
-                .output()
-                .await
-                .map_err(|err| PodraError::Transport {
-                    message: format!("failed to run adb input command: {err}"),
-                })?;
+            let adb_bin = resolve_adb_binary(&self.config.adb_bin);
+            let out = tokio::time::timeout(
+                INPUT_TIMEOUT,
+                Command::new(&adb_bin)
+                    .args(&args)
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await
+            .map_err(|_| PodraError::Transport {
+                message: "adb input command timed out".to_owned(),
+            })?
+            .map_err(|err| PodraError::Transport {
+                message: format!("failed to run adb input command: {err}"),
+            })?;
             if !out.status.success() {
                 let stderr = String::from_utf8_lossy(&out.stderr);
                 return Err(PodraError::Transport {
@@ -327,7 +530,13 @@ impl FrameSource for ScrcpyFrameSource {
     }
 
     async fn detach(&self, stream_id: &StreamId) -> Result<(), PodraError> {
-        lock_unpoisoned(&self.streams).remove(stream_id);
+        let removed = lock_unpoisoned(&self.streams).remove(stream_id);
+        if let Some(mut entry) = removed
+            && let Some(handle) = entry.pump_task.take()
+        {
+            handle.abort();
+            let _ = handle.await;
+        }
         Ok(())
     }
 }

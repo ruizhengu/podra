@@ -44,12 +44,13 @@ impl FakeFrameSource {
             })?;
         entry.next_seq += 1;
         let seq = entry.next_seq;
-        let pixel_count = usize::try_from(width.saturating_mul(height)).unwrap_or(0);
-        let rgba: Arc<[u8]> = vec![0x16u8; pixel_count.saturating_mul(4)].into();
+        let rgba = render_synthetic_phone_rgba(width, height, seq);
         let _ = entry.tx.send(Some(VideoFrame {
             seq,
             width,
             height,
+            native_width: width,
+            native_height: height,
             rgba,
         }));
         Ok(seq)
@@ -82,11 +83,15 @@ impl FrameSource for FakeFrameSource {
         quality: QualityTier,
     ) -> Result<FrameStreamHandle, PodraError> {
         let stream_id = StreamId::generate();
+        let width = 180;
+        let height = 360;
         let (tx, rx) = watch::channel(Some(VideoFrame {
             seq: 1,
-            width: quality.max_size(),
-            height: quality.max_size() * 2,
-            rgba: vec![0x11u8; 4].into(),
+            width,
+            height,
+            native_width: width,
+            native_height: height,
+            rgba: render_synthetic_phone_rgba(width, height, 1),
         }));
 
         lock_unpoisoned(&self.streams).insert(
@@ -137,4 +142,57 @@ impl FrameSource for FakeFrameSource {
         lock_unpoisoned(&self.streams).remove(stream_id);
         Ok(())
     }
+}
+
+/// Renders a crisp Obsidian Dark synthetic Android home-screen bitmap for `--demo` and tests.
+fn render_synthetic_phone_rgba(width: u32, height: u32, seq: u64) -> Arc<[u8]> {
+    let w = usize::try_from(width).unwrap_or(0);
+    let h = usize::try_from(height).unwrap_or(0);
+    let mut buf = vec![0u8; w.saturating_mul(h).saturating_mul(4)];
+    let accent_shift = (seq % 24) as u8;
+
+    for y in 0..h {
+        let ny = y as f32 / h.max(1) as f32;
+        for x in 0..w {
+            let nx = x as f32 / w.max(1) as f32;
+            // Subtle Obsidian Dark wallpaper gradient.
+            let mut r = 14u8.saturating_add((ny * 10.0) as u8);
+            let mut g = 16u8.saturating_add((ny * 12.0) as u8);
+            let mut b = 24u8.saturating_add((ny * 20.0) as u8);
+
+            // Top status bar pill.
+            if ny < 0.06 {
+                r = 20;
+                g = 22;
+                b = 30;
+            }
+            // Hero card block.
+            if (0.11..0.28).contains(&ny) && (0.08..0.92).contains(&nx) {
+                r = 28u8.saturating_add(accent_shift / 3);
+                g = 36u8.saturating_add(accent_shift / 2);
+                b = 58u8.saturating_add(accent_shift);
+            }
+            // 2x2 app widget cards.
+            let in_row = (0.33..0.48).contains(&ny) || (0.52..0.67).contains(&ny);
+            let in_col = (0.08..0.47).contains(&nx) || (0.53..0.92).contains(&nx);
+            if in_row && in_col {
+                r = 24;
+                g = 26;
+                b = 34;
+            }
+            // Bottom dock bar.
+            if (0.86..0.94).contains(&ny) && (0.12..0.88).contains(&nx) {
+                r = 32;
+                g = 34;
+                b = 44;
+            }
+
+            let idx = (y * w + x) * 4;
+            buf[idx] = r;
+            buf[idx + 1] = g;
+            buf[idx + 2] = b;
+            buf[idx + 3] = 255;
+        }
+    }
+    buf.into()
 }

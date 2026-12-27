@@ -5,7 +5,10 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_trait::async_trait;
+use gpui::RenderImage;
+use image::{Frame as ImageFrame, RgbaImage};
 use podra_core::{DeviceId, DeviceSnapshot, PodraError};
+use smallvec::smallvec;
 use tokio::sync::watch;
 use uuid::Uuid;
 
@@ -100,8 +103,14 @@ impl QualityTier {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VideoFrame {
     pub seq: u64,
+    /// Preview bitmap width in pixels (may be downscaled from the physical display).
     pub width: u32,
+    /// Preview bitmap height in pixels (may be downscaled from the physical display).
     pub height: u32,
+    /// Native Android display width in physical pixels (used for ADB/scrcpy input scaling).
+    pub native_width: u32,
+    /// Native Android display height in physical pixels (used for ADB/scrcpy input scaling).
+    pub native_height: u32,
     /// Tightly packed RGBA8 pixel data (`width * height * 4` bytes).
     pub rgba: Arc<[u8]>,
 }
@@ -127,12 +136,95 @@ pub enum InputEvent {
         screen_width: u32,
         screen_height: u32,
     },
+    Swipe {
+        x1_norm: f32,
+        y1_norm: f32,
+        x2_norm: f32,
+        y2_norm: f32,
+        duration_ms: u32,
+        screen_width: u32,
+        screen_height: u32,
+    },
     KeyPress {
         android_keycode: u32,
     },
     Text {
         text: String,
     },
+}
+
+/// Converts a decoded RGBA8 [`VideoFrame`] into a GPUI [`RenderImage`] (BGRA pixel order).
+///
+/// Returns `None` if dimensions are zero or `frame.rgba.len() != width * height * 4`.
+#[must_use]
+pub fn rgba_frame_to_render_image(frame: &VideoFrame) -> Option<Arc<RenderImage>> {
+    if frame.width == 0 || frame.height == 0 {
+        return None;
+    }
+    let expected_len = usize::try_from(frame.width)
+        .ok()?
+        .checked_mul(usize::try_from(frame.height).ok()?)?
+        .checked_mul(4)?;
+    if frame.rgba.len() != expected_len {
+        return None;
+    }
+
+    let mut bgra = Vec::with_capacity(expected_len);
+    let (chunks, _) = frame.rgba.as_chunks::<4>();
+    for px in chunks {
+        bgra.push(px[2]); // B
+        bgra.push(px[1]); // G
+        bgra.push(px[0]); // R
+        bgra.push(px[3]); // A
+    }
+    let buf = RgbaImage::from_raw(frame.width, frame.height, bgra)?;
+    Some(Arc::new(RenderImage::new(smallvec![ImageFrame::new(buf)])))
+}
+
+/// Window-space rectangle describing a device screen container.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScreenRect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// Maps a window-space pointer position against the `ObjectFit::Contain` fitted image rectangle
+/// inside `container`.
+///
+/// When `clamp_outside` is `false` (used on pointer down), points outside the fitted image rect
+/// (e.g., letterbox/pillarbox bars) return `None`. When `clamp_outside` is `true` (used on swipe
+/// release), points are clamped to `[0.0, 1.0]` so edge-reaching drags are not silently dropped.
+#[must_use]
+pub fn map_contained_screen_point(
+    x: f32,
+    y: f32,
+    container: ScreenRect,
+    image_size: (u32, u32),
+    clamp_outside: bool,
+) -> Option<(f32, f32)> {
+    let (image_w, image_h) = image_size;
+    if container.width <= 0.0 || container.height <= 0.0 || image_w == 0 || image_h == 0 {
+        return None;
+    }
+    let img_aspect = image_w as f32 / image_h as f32;
+    let box_aspect = container.width / container.height;
+    let (fit_w, fit_h) = if img_aspect > box_aspect {
+        (container.width, container.width / img_aspect)
+    } else {
+        (container.height * img_aspect, container.height)
+    };
+    let fit_x = container.x + (container.width - fit_w) * 0.5;
+    let fit_y = container.y + (container.height - fit_h) * 0.5;
+
+    if !clamp_outside && (x < fit_x || x > fit_x + fit_w || y < fit_y || y > fit_y + fit_h) {
+        return None;
+    }
+    Some((
+        ((x - fit_x) / fit_w).clamp(0.0, 1.0),
+        ((y - fit_y) / fit_h).clamp(0.0, 1.0),
+    ))
 }
 
 /// Active live frame subscription backed by a single-slot latest-frame mailbox (`watch`).
