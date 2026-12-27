@@ -217,6 +217,19 @@ fn scrcpy_wire_packet_encoding_and_zero_jdk_server_args() {
     assert_eq!(x, 540);
     assert_eq!(y, 600);
 
+    // Tap -> 2 packets (ACTION_DOWN + ACTION_UP), 32 bytes each (#9).
+    let tap_pkts = encode_scrcpy_control_packet(&InputEvent::Tap {
+        x_norm: 0.5,
+        y_norm: 0.25,
+        screen_width: 540,
+        screen_height: 1200,
+    });
+    assert_eq!(tap_pkts.len(), 2);
+    assert_eq!(tap_pkts[0].len(), 32);
+    assert_eq!(tap_pkts[0][1], 0); // ACTION_DOWN
+    assert_eq!(tap_pkts[1].len(), 32);
+    assert_eq!(tap_pkts[1][1], 1); // ACTION_UP
+
     // KeyPress -> 2 packets (ACTION_DOWN + ACTION_UP), 14 bytes each.
     let key_pkts = encode_scrcpy_control_packet(&InputEvent::KeyPress { android_keycode: 4 });
     assert_eq!(key_pkts.len(), 2);
@@ -932,7 +945,7 @@ echo '{{"type":"result","status":"success"}}'
 
 #[test]
 fn rgba_frame_to_render_image_converts_valid_frames_and_rejects_malformed_buffers() {
-    use podra_app::video::{VideoFrame, rgba_frame_to_render_image};
+    use podra_app::video::{PixelFormat, VideoFrame, rgba_frame_to_render_image};
 
     let valid = VideoFrame {
         seq: 1,
@@ -940,6 +953,7 @@ fn rgba_frame_to_render_image_converts_valid_frames_and_rejects_malformed_buffer
         height: 2,
         native_width: 1080,
         native_height: 2400,
+        format: PixelFormat::Rgba8,
         rgba: vec![
             255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
         ]
@@ -947,12 +961,25 @@ fn rgba_frame_to_render_image_converts_valid_frames_and_rejects_malformed_buffer
     };
     assert!(rgba_frame_to_render_image(&valid).is_some());
 
+    // Zero-swizzle BGRA8 fast path (Apple VideoToolbox output).
+    let valid_bgra = VideoFrame {
+        seq: 10,
+        width: 2,
+        height: 2,
+        native_width: 1080,
+        native_height: 2400,
+        format: PixelFormat::Bgra8,
+        rgba: vec![0x10u8; 16].into(),
+    };
+    assert!(rgba_frame_to_render_image(&valid_bgra).is_some());
+
     let wrong_len = VideoFrame {
         seq: 2,
         width: 2,
         height: 2,
         native_width: 2,
         native_height: 2,
+        format: PixelFormat::Rgba8,
         rgba: vec![0u8; 8].into(),
     };
     assert!(rgba_frame_to_render_image(&wrong_len).is_none());
@@ -963,6 +990,7 @@ fn rgba_frame_to_render_image_converts_valid_frames_and_rejects_malformed_buffer
         height: 2,
         native_width: 0,
         native_height: 2,
+        format: PixelFormat::Rgba8,
         rgba: Vec::new().into(),
     };
     assert!(rgba_frame_to_render_image(&zero_dim).is_none());
@@ -1141,4 +1169,69 @@ exit 0
             .await
             .is_err()
     );
+}
+
+#[test]
+fn h264_annex_b_splitter_avcc_converter_and_scrcpy_v3_headers() {
+    use podra_app::video::h264::{
+        NALU_TYPE_IDR, NALU_TYPE_PPS, NALU_TYPE_SPS, nalu_type, nalus_to_avcc,
+        parse_scrcpy_packet_header, parse_scrcpy_video_header, split_annex_b_nalus,
+    };
+
+    // Mixed 4-byte and 3-byte Annex-B start codes containing SPS, PPS, and IDR NALUs.
+    let stream = [
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E, // SPS (type 7)
+        0x00, 0x00, 0x01, 0x68, 0xCE, 0x3C, 0x80, // PPS (type 8)
+        0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, // IDR (type 5)
+    ];
+    let nalus = split_annex_b_nalus(&stream);
+    assert_eq!(nalus.len(), 3);
+    assert_eq!(nalu_type(nalus[0]), Some(NALU_TYPE_SPS));
+    assert_eq!(nalu_type(nalus[1]), Some(NALU_TYPE_PPS));
+    assert_eq!(nalu_type(nalus[2]), Some(NALU_TYPE_IDR));
+
+    let avcc = nalus_to_avcc(&[nalus[2]]);
+    assert_eq!(avcc, vec![0x00, 0x00, 0x00, 0x03, 0x65, 0x88, 0x84]);
+
+    // scrcpy v3.1 12-byte video header: "h264" + 1080 + 2400.
+    let mut vhdr = [0u8; 12];
+    vhdr[0..4].copy_from_slice(b"h264");
+    vhdr[4..8].copy_from_slice(&1080u32.to_be_bytes());
+    vhdr[8..12].copy_from_slice(&2400u32.to_be_bytes());
+    let parsed_vhdr = parse_scrcpy_video_header(vhdr).expect("valid h264 header");
+    assert_eq!(parsed_vhdr.width, 1080);
+    assert_eq!(parsed_vhdr.height, 2400);
+
+    let mut bad_vhdr = vhdr;
+    bad_vhdr[0..4].copy_from_slice(b"av01");
+    assert!(parse_scrcpy_video_header(bad_vhdr).is_err());
+
+    // scrcpy v3.1 12-byte packet header: config + keyframe flags + PTS + size.
+    let pts_flags: u64 = (1u64 << 63) | (1u64 << 62) | 42_000;
+    let mut phdr = [0u8; 12];
+    phdr[0..8].copy_from_slice(&pts_flags.to_be_bytes());
+    phdr[8..12].copy_from_slice(&1234u32.to_be_bytes());
+    let parsed_phdr = parse_scrcpy_packet_header(phdr);
+    assert!(parsed_phdr.is_config);
+    assert!(parsed_phdr.is_keyframe);
+    assert_eq!(parsed_phdr.pts, 42_000);
+    assert_eq!(parsed_phdr.packet_size, 1234);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn videotoolbox_decoder_handles_empty_and_non_idr_packets_safely() {
+    use podra_app::video::videotoolbox::VideoToolboxDecoder;
+
+    let mut dec = VideoToolboxDecoder::new();
+    // Empty or non-Annex-B packets are safely ignored.
+    assert!(dec.decode_annex_b(&[], false).expect("empty").is_none());
+    // Non-IDR P-frame before any SPS/PPS or IDR is safely dropped.
+    let p_frame = [0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x22];
+    assert!(
+        dec.decode_annex_b(&p_frame, false)
+            .expect("drop pre-idr")
+            .is_none()
+    );
+    drop(dec);
 }

@@ -25,7 +25,9 @@ gpui_platform = { workspace = true, features = ["font-kit"] }
 image.workspace = true
 libc.workspace = true
 podra-core.workspace = true
+reqwest.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 smallvec.workspace = true
 tokio.workspace = true
 toml_edit.workspace = true
