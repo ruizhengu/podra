@@ -366,6 +366,10 @@ async fn run_daemon(socket_path: PathBuf) -> Result<(), PodraError> {
         );
     }
 
+    #[cfg(unix)]
+    let mut sigterm =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+
     let server = DaemonServer::bind(
         socket_path.clone(),
         Arc::clone(&fleet) as Arc<dyn FleetControl>,
@@ -376,6 +380,9 @@ async fn run_daemon(socket_path: PathBuf) -> Result<(), PodraError> {
     tracing::info!(socket = %socket_path.display(), "podra daemon listening");
 
     let serve_task = tokio::spawn(server.serve(shutdown_rx));
+    #[cfg(unix)]
+    wait_for_shutdown_signal(sigterm.as_mut()).await;
+    #[cfg(not(unix))]
     wait_for_shutdown_signal().await;
     tracing::info!("shutdown signal received; stopping podra daemon");
     let _ = shutdown_tx.send(true);
@@ -387,26 +394,24 @@ async fn run_daemon(socket_path: PathBuf) -> Result<(), PodraError> {
     serve_res
 }
 
-async fn wait_for_shutdown_signal() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        match signal(SignalKind::terminate()) {
-            Ok(mut sigterm) => {
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {}
-                    _ = sigterm.recv() => {}
-                }
-            }
-            Err(_) => {
-                let _ = tokio::signal::ctrl_c().await;
+#[cfg(unix)]
+async fn wait_for_shutdown_signal(sigterm: Option<&mut tokio::signal::unix::Signal>) {
+    match sigterm {
+        Some(sigterm) => {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = sigterm.recv() => {}
             }
         }
+        None => {
+            let _ = tokio::signal::ctrl_c().await;
+        }
     }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
+}
+
+#[cfg(not(unix))]
+async fn wait_for_shutdown_signal() {
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 fn print_json<T: Serialize>(value: &T) -> Result<(), PodraError> {
