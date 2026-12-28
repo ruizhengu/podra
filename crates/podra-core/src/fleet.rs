@@ -941,6 +941,9 @@ impl<B: DeviceBackend + 'static> Fleet<B> {
     ) -> tokio::task::JoinHandle<()> {
         let fleet = Arc::clone(self);
         tokio::spawn(async move {
+            if *shutdown.borrow() {
+                return;
+            }
             let mut ticker = tokio::time::interval(interval);
             loop {
                 tokio::select! {
@@ -966,6 +969,9 @@ impl<B: DeviceBackend + 'static> Fleet<B> {
     ) -> tokio::task::JoinHandle<()> {
         let fleet = Arc::clone(self);
         tokio::spawn(async move {
+            if *shutdown.borrow() {
+                return;
+            }
             let mut ticker = tokio::time::interval(interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             // Skip the immediate initial tick because startup discovery runs before polling.
@@ -979,8 +985,18 @@ impl<B: DeviceBackend + 'static> Fleet<B> {
                         }
                     }
                     _ = ticker.tick() => {
-                        if let Err(err) = fleet.refresh_devices().await {
-                            tracing::debug!(error = %err, "periodic device discovery tick failed");
+                        tokio::select! {
+                            biased;
+                            changed = shutdown.changed() => {
+                                if changed.is_err() || *shutdown.borrow() {
+                                    break;
+                                }
+                            }
+                            res = fleet.refresh_devices() => {
+                                if let Err(err) = res {
+                                    tracing::debug!(error = %err, "periodic device discovery tick failed");
+                                }
+                            }
                         }
                     }
                 }

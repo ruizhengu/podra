@@ -68,19 +68,36 @@ pub(super) enum SdkSetupState {
 }
 
 #[derive(Debug, Default)]
+pub(super) struct DeviceLogcatState {
+    pub entries: Vec<String>,
+    pub loading: bool,
+    generation: u64,
+}
+
+#[derive(Debug, Default)]
 pub(super) struct LogcatDrawerState {
     pub open_device: Option<DeviceId>,
-    pub entries: HashMap<DeviceId, Vec<String>>,
-    pub loading: HashMap<DeviceId, bool>,
+    pub per_device: HashMap<DeviceId, DeviceLogcatState>,
 }
 
 impl LogcatDrawerState {
+    fn bump_generation(&mut self, device_id: &DeviceId) -> u64 {
+        let state = self.per_device.entry(device_id.clone()).or_default();
+        state.generation = state.generation.wrapping_add(1);
+        state.generation
+    }
+
+    fn is_current_generation(&self, device_id: &DeviceId, generation: u64) -> bool {
+        self.per_device
+            .get(device_id)
+            .is_some_and(|s| s.generation == generation)
+    }
+
     fn remove_device(&mut self, device_id: &DeviceId) {
         if self.open_device.as_ref() == Some(device_id) {
             self.open_device = None;
         }
-        self.entries.remove(device_id);
-        self.loading.remove(device_id);
+        self.per_device.remove(device_id);
     }
 }
 
@@ -1037,7 +1054,12 @@ impl PodraWorkstation {
     }
 
     pub(super) fn on_refresh_logcat(&mut self, device_id: DeviceId, cx: &mut Context<Self>) {
-        self.logcat.loading.insert(device_id.clone(), true);
+        let generation = self.logcat.bump_generation(&device_id);
+        self.logcat
+            .per_device
+            .entry(device_id.clone())
+            .or_default()
+            .loading = true;
         cx.notify();
 
         let fleet = Arc::clone(&self.fleet);
@@ -1058,13 +1080,17 @@ impl PodraWorkstation {
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                view.logcat.loading.insert(device_id.clone(), false);
+                if !view.logcat.is_current_generation(&device_id, generation) {
+                    return;
+                }
+                let state = view.logcat.per_device.entry(device_id).or_default();
+                state.loading = false;
                 match res {
                     Ok(Ok(DeviceOpResult::Logs { entries })) => {
-                        view.logcat.entries.insert(device_id, entries);
+                        state.entries = entries;
                     }
                     Ok(Ok(_)) => {
-                        view.logcat.entries.insert(device_id, Vec::new());
+                        state.entries.clear();
                     }
                     Ok(Err(err)) => {
                         view.store.status_banner = Some(err.to_string());
@@ -1080,7 +1106,10 @@ impl PodraWorkstation {
     }
 
     pub(super) fn on_clear_logcat(&mut self, device_id: DeviceId, cx: &mut Context<Self>) {
-        self.logcat.entries.insert(device_id, Vec::new());
+        self.logcat.bump_generation(&device_id);
+        let state = self.logcat.per_device.entry(device_id).or_default();
+        state.loading = false;
+        state.entries.clear();
         cx.notify();
     }
 

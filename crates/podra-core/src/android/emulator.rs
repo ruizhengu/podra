@@ -256,7 +256,18 @@ impl DeviceBackend for AndroidEmulatorAdapter {
     async fn discover(&self) -> Result<Vec<DiscoveredDevice>, PodraError> {
         let adb_bin = resolve_adb_binary(&self.config.adb_bin);
         let Some(out) = run_adb_discover(self.runner.as_ref(), &adb_bin).await? else {
-            crate::lock_unpoisoned(&self.discovered_instances).clear();
+            // Preserve recorded instance IDs and fail discovery if we previously observed live
+            // emulators so a transient missing-ADB tick never detaches active devices or drops
+            // stale-handle protection. On clean first run (no previously discovered emulators),
+            // return empty so `list_devices()` / `podra ps` succeeds before SDK install.
+            if !crate::lock_unpoisoned(&self.discovered_instances).is_empty() {
+                return Err(PodraError::Backend {
+                    message: format!(
+                        "adb binary `{}` temporarily unavailable; preserving previously discovered emulators",
+                        adb_bin.display()
+                    ),
+                });
+            }
             return Ok(Vec::new());
         };
         if !out.success() {

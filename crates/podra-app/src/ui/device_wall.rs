@@ -62,12 +62,15 @@ impl PodraWorkstation {
             .p_6()
             .child(
                 div()
+                    .id("device-wall-scroll")
                     .flex_1()
+                    .min_h_0()
                     .w_full()
+                    .overflow_y_scroll()
                     .flex()
                     .flex_row()
                     .flex_wrap()
-                    .items_center()
+                    .items_start()
                     .justify_center()
                     .gap_8()
                     .when(tiles.is_empty(), |this| {
@@ -645,8 +648,9 @@ impl PodraWorkstation {
     ) -> AnyElement {
         let refresh_id = device_id.clone();
         let clear_id = device_id.clone();
-        let loading = self.logcat.loading.get(device_id).copied().unwrap_or(false);
-        let entries = self.logcat.entries.get(device_id);
+        let state = self.logcat.per_device.get(device_id);
+        let loading = state.is_some_and(|s| s.loading);
+        let entries = state.map(|s| &s.entries);
 
         let lines: Vec<AnyElement> = if loading {
             vec![

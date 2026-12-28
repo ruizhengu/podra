@@ -173,15 +173,41 @@ fn candidate_sdk_roots() -> Vec<PathBuf> {
     roots
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 fn find_on_path(binary: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
         let candidate = dir.join(binary);
-        if candidate.is_file() {
+        if is_executable_file(&candidate) {
             return Some(candidate);
         }
     }
     None
+}
+
+fn is_bare_command_name(path: &Path) -> bool {
+    let mut comps = path.components();
+    matches!(
+        (comps.next(), comps.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    )
 }
 
 fn resolve_sdk_binary(
@@ -189,7 +215,13 @@ fn resolve_sdk_binary(
     sdk_rel_path: &[&str],
     path_name: Option<&str>,
 ) -> PathBuf {
-    if configured.is_file() {
+    if is_bare_command_name(configured) {
+        if let Some(name) = configured.to_str()
+            && let Some(found) = find_on_path(name)
+        {
+            return found;
+        }
+    } else if is_executable_file(configured) {
         return configured.to_path_buf();
     }
     for root in candidate_sdk_roots() {
@@ -197,7 +229,7 @@ fn resolve_sdk_binary(
         for seg in sdk_rel_path {
             candidate.push(seg);
         }
-        if candidate.is_file() {
+        if is_executable_file(&candidate) {
             return candidate;
         }
     }
@@ -253,6 +285,26 @@ pub(super) async fn run_adb_discover(
         );
     }
     Ok(out)
+}
+
+/// Maximum supported `adb shell input swipe` duration (30s), leaving ample headroom below the
+/// 60s default fleet backend operation timeout for ADB startup and response overhead.
+const MAX_SWIPE_DURATION_MS: u32 = 30_000;
+
+/// Splits `text` so literal `%s` sequences are never passed in a single `adb shell input text`
+/// invocation (Android's `input text` decoder converts `%s` into a space regardless of shell
+/// quoting). Splitting between `%` and `s` preserves the literal `%s` while still allowing
+/// ordinary spaces in each chunk to be encoded as `%s`.
+pub(super) fn split_input_text_chunks(mut remaining: &str) -> Vec<&str> {
+    let mut chunks = Vec::new();
+    while let Some(idx) = remaining.find("%s") {
+        chunks.push(&remaining[..=idx]);
+        remaining = &remaining[idx + 1..];
+    }
+    if !remaining.is_empty() {
+        chunks.push(remaining);
+    }
+    chunks
 }
 
 fn validate_keycode(raw: &str) -> Result<&str, PodraError> {
@@ -449,10 +501,12 @@ pub(super) async fn exec_adb_op(
             duration_ms,
         } => {
             if let Some(ms) = duration_ms
-                && (ms == 0 || ms > 60_000)
+                && (ms == 0 || ms > MAX_SWIPE_DURATION_MS)
             {
                 return Err(PodraError::InvalidInput {
-                    message: format!("swipe duration_ms must be between 1 and 60000 (got {ms})"),
+                    message: format!(
+                        "swipe duration_ms must be between 1 and {MAX_SWIPE_DURATION_MS} (got {ms})"
+                    ),
                 });
             }
             let x1_str = x1.to_string();
@@ -485,15 +539,17 @@ pub(super) async fn exec_adb_op(
                     message: "input_text `text` cannot contain control characters; use press_key for enter/tab/backspace".to_owned(),
                 });
             }
-            let adb_escaped = text.replace(' ', "%s");
-            let quoted = shell_quote(&adb_escaped);
-            run_adb_checked(
-                runner,
-                adb_bin,
-                handle,
-                &["shell", "input", "text", &quoted],
-            )
-            .await?;
+            for chunk in split_input_text_chunks(&text) {
+                let adb_escaped = chunk.replace(' ', "%s");
+                let quoted = shell_quote(&adb_escaped);
+                run_adb_checked(
+                    runner,
+                    adb_bin,
+                    handle,
+                    &["shell", "input", "text", &quoted],
+                )
+                .await?;
+            }
             Ok(DeviceOpResult::Ok {
                 message: format!("typed {} character(s)", text.chars().count()),
             })

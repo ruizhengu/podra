@@ -1110,7 +1110,7 @@ fn tool_definitions() -> Vec<Value> {
                     "y1": { "type": "integer", "minimum": 0 },
                     "x2": { "type": "integer", "minimum": 0 },
                     "y2": { "type": "integer", "minimum": 0 },
-                    "duration_ms": { "type": "integer", "minimum": 1, "maximum": 60000, "description": "Optional swipe duration in milliseconds." }
+                    "duration_ms": { "type": "integer", "minimum": 1, "maximum": 30000, "description": "Optional swipe duration in milliseconds (max 30000)." }
                 },
                 "required": ["x1", "y1", "x2", "y2"]
             }
