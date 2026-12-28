@@ -366,9 +366,7 @@ async fn run_daemon(socket_path: PathBuf) -> Result<(), PodraError> {
         );
     }
 
-    #[cfg(unix)]
-    let mut sigterm =
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    let shutdown_signals = ShutdownSignals::install();
 
     let server = DaemonServer::bind(
         socket_path.clone(),
@@ -380,10 +378,7 @@ async fn run_daemon(socket_path: PathBuf) -> Result<(), PodraError> {
     tracing::info!(socket = %socket_path.display(), "podra daemon listening");
 
     let serve_task = tokio::spawn(server.serve(shutdown_rx));
-    #[cfg(unix)]
-    wait_for_shutdown_signal(sigterm.as_mut()).await;
-    #[cfg(not(unix))]
-    wait_for_shutdown_signal().await;
+    shutdown_signals.wait().await;
     tracing::info!("shutdown signal received; stopping podra daemon");
     let _ = shutdown_tx.send(true);
 
@@ -394,24 +389,30 @@ async fn run_daemon(socket_path: PathBuf) -> Result<(), PodraError> {
     serve_res
 }
 
-#[cfg(unix)]
-async fn wait_for_shutdown_signal(sigterm: Option<&mut tokio::signal::unix::Signal>) {
-    match sigterm {
-        Some(sigterm) => {
+struct ShutdownSignals {
+    #[cfg(unix)]
+    sigterm: Option<tokio::signal::unix::Signal>,
+}
+
+impl ShutdownSignals {
+    fn install() -> Self {
+        Self {
+            #[cfg(unix)]
+            sigterm: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok(),
+        }
+    }
+
+    async fn wait(self) {
+        #[cfg(unix)]
+        if let Some(mut sigterm) = self.sigterm {
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => {}
                 _ = sigterm.recv() => {}
             }
+            return;
         }
-        None => {
-            let _ = tokio::signal::ctrl_c().await;
-        }
+        let _ = tokio::signal::ctrl_c().await;
     }
-}
-
-#[cfg(not(unix))]
-async fn wait_for_shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
 }
 
 fn print_json<T: Serialize>(value: &T) -> Result<(), PodraError> {
