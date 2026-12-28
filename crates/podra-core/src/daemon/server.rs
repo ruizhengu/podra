@@ -318,7 +318,13 @@ impl ServerContext {
 
     /// Returns the compensation follow-up required if `response` commits state that must be undone
     /// when the reply cannot be delivered to the caller.
-    fn compensation_action(response: &DaemonResponse) -> Option<PendingCompensation> {
+    fn compensation_action(
+        requires_receipt_ack: bool,
+        response: &DaemonResponse,
+    ) -> Option<PendingCompensation> {
+        if !requires_receipt_ack {
+            return None;
+        }
         match response {
             DaemonResponse::Ok {
                 payload: DaemonResult::Lease(lease),
@@ -993,7 +999,8 @@ async fn handle_connection(
         return Ok(());
     }
 
-    let dispatch_result = if envelope.request.requires_receipt_ack() {
+    let requires_receipt_ack = envelope.request.requires_receipt_ack();
+    let dispatch_result = if requires_receipt_ack {
         // Let committing dispatches finish within the server's drain timeout so wrapped
         // `FleetControl` implementations that commit before returning still record ownership
         // or enqueue compensation.
@@ -1011,7 +1018,7 @@ async fn handle_connection(
     };
     // Queue compensation BEFORE encoding or awaiting the socket write so a shutdown abort during
     // response delivery or ClientAck wait still leaves the committed lease or takeover queued.
-    let pending_action = ServerContext::compensation_action(&response);
+    let pending_action = ServerContext::compensation_action(requires_receipt_ack, &response);
     let inline_guard = pending_action.as_ref().map(|action| {
         ctx.queue_compensation(action.clone(), true);
         InlineCompensationGuard {
