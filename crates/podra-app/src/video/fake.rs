@@ -147,7 +147,7 @@ impl FrameSource for FakeFrameSource {
 }
 
 /// Renders a crisp Obsidian Dark synthetic Android home-screen bitmap for `--demo` and tests.
-fn render_synthetic_phone_rgba(width: u32, height: u32, seq: u64) -> Arc<[u8]> {
+fn render_synthetic_phone_rgba(width: u32, height: u32, seq: u64) -> Arc<Vec<u8>> {
     let w = usize::try_from(width).unwrap_or(0);
     let h = usize::try_from(height).unwrap_or(0);
     let mut buf = vec![0u8; w.saturating_mul(h).saturating_mul(4)];
@@ -196,5 +196,5 @@ fn render_synthetic_phone_rgba(width: u32, height: u32, seq: u64) -> Arc<[u8]> {
             buf[idx + 3] = 255;
         }
     }
-    buf.into()
+    Arc::new(buf)
 }

@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use podra_core::{
     AcquireRequest, AgentIdentity, DeviceKind, DeviceOp, DeviceOpResult, DeviceSpec, FleetControl,
@@ -15,6 +16,9 @@ use uuid::Uuid;
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 const MAX_MCP_LINE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CONCURRENT_MCP_REQUESTS: usize = 64;
+/// Bounded grace period to finish already-dispatched requests when stdin closes cleanly (e.g.,
+/// piped JSON-RPC batches) before aborting any remaining parked calls and releasing leases.
+const EOF_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 const ERR_PARSE: i32 = -32700;
 const ERR_INVALID_REQUEST: i32 = -32600;
@@ -231,8 +235,17 @@ impl McpServer {
             )
             .await;
 
-        // Mark session closing before aborting in-flight handlers so any concurrent acquire that
-        // finishes racing shutdown immediately releases its lease instead of leaking it.
+        // When stdin reaches clean EOF (e.g. piped batch requests), let already-dispatched
+        // handlers finish writing their responses before closing the session and releasing leases.
+        if loop_res.is_ok() && !tasks.is_empty() {
+            let _ = tokio::time::timeout(EOF_DRAIN_TIMEOUT, async {
+                while tasks.join_next().await.is_some() {}
+            })
+            .await;
+        }
+
+        // Mark session closing before aborting any still-parked handlers so a concurrent acquire
+        // that finishes racing shutdown immediately releases its lease instead of leaking it.
         let owned = lock_session(&session).begin_close_and_drain();
         tasks.abort_all();
         while tasks.join_next().await.is_some() {}
@@ -780,6 +793,91 @@ async fn call_tool(
             let parsed: LeaseOnlyArgs = parse_args(name, args)?;
             exec_leased(fleet, session, parsed.lease_id.as_deref(), DeviceOp::UiTree).await
         }
+        "tap" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct TapArgs {
+                #[serde(default)]
+                lease_id: Option<String>,
+                x: u32,
+                y: u32,
+            }
+            let parsed: TapArgs = parse_args(name, args)?;
+            exec_leased(
+                fleet,
+                session,
+                parsed.lease_id.as_deref(),
+                DeviceOp::Tap {
+                    x: parsed.x,
+                    y: parsed.y,
+                },
+            )
+            .await
+        }
+        "swipe" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct SwipeArgs {
+                #[serde(default)]
+                lease_id: Option<String>,
+                x1: u32,
+                y1: u32,
+                x2: u32,
+                y2: u32,
+                #[serde(default)]
+                duration_ms: Option<u32>,
+            }
+            let parsed: SwipeArgs = parse_args(name, args)?;
+            exec_leased(
+                fleet,
+                session,
+                parsed.lease_id.as_deref(),
+                DeviceOp::Swipe {
+                    x1: parsed.x1,
+                    y1: parsed.y1,
+                    x2: parsed.x2,
+                    y2: parsed.y2,
+                    duration_ms: parsed.duration_ms,
+                },
+            )
+            .await
+        }
+        "input_text" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct InputTextArgs {
+                #[serde(default)]
+                lease_id: Option<String>,
+                text: String,
+            }
+            let parsed: InputTextArgs = parse_args(name, args)?;
+            exec_leased(
+                fleet,
+                session,
+                parsed.lease_id.as_deref(),
+                DeviceOp::InputText { text: parsed.text },
+            )
+            .await
+        }
+        "press_key" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct PressKeyArgs {
+                #[serde(default)]
+                lease_id: Option<String>,
+                keycode: String,
+            }
+            let parsed: PressKeyArgs = parse_args(name, args)?;
+            exec_leased(
+                fleet,
+                session,
+                parsed.lease_id.as_deref(),
+                DeviceOp::PressKey {
+                    keycode: parsed.keycode,
+                },
+            )
+            .await
+        }
         unknown => Err(PodraError::Protocol {
             message: format!("unknown MCP tool `{unknown}`"),
         }),
@@ -986,6 +1084,59 @@ fn tool_definitions() -> Vec<Value> {
                 "properties": {
                     "lease_id": lease_id_prop()
                 }
+            }
+        }),
+        json!({
+            "name": "tap",
+            "description": "Tap on the leased device screen at native display pixel coordinates (x, y).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "lease_id": lease_id_prop(),
+                    "x": { "type": "integer", "minimum": 0, "description": "Horizontal pixel coordinate." },
+                    "y": { "type": "integer", "minimum": 0, "description": "Vertical pixel coordinate." }
+                },
+                "required": ["x", "y"]
+            }
+        }),
+        json!({
+            "name": "swipe",
+            "description": "Swipe on the leased device screen from (x1, y1) to (x2, y2) in native display pixels.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "lease_id": lease_id_prop(),
+                    "x1": { "type": "integer", "minimum": 0 },
+                    "y1": { "type": "integer", "minimum": 0 },
+                    "x2": { "type": "integer", "minimum": 0 },
+                    "y2": { "type": "integer", "minimum": 0 },
+                    "duration_ms": { "type": "integer", "minimum": 1, "maximum": 30000, "description": "Optional swipe duration in milliseconds (max 30000)." }
+                },
+                "required": ["x1", "y1", "x2", "y2"]
+            }
+        }),
+        json!({
+            "name": "input_text",
+            "description": "Type text into the currently focused input field on the leased device.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "lease_id": lease_id_prop(),
+                    "text": { "type": "string", "minLength": 1, "description": "Text string to type (spaces are automatically escaped)." }
+                },
+                "required": ["text"]
+            }
+        }),
+        json!({
+            "name": "press_key",
+            "description": "Send an Android hardware/system key event (e.g. KEYCODE_HOME, KEYCODE_BACK, KEYCODE_ENTER, or numeric keycode).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "lease_id": lease_id_prop(),
+                    "keycode": { "type": "string", "description": "Android keycode name (`KEYCODE_*`) or integer (0..=999)." }
+                },
+                "required": ["keycode"]
             }
         }),
     ]

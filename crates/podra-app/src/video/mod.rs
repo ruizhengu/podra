@@ -123,7 +123,7 @@ pub struct VideoFrame {
     /// Pixel layout of [`Self::rgba`]. `Bgra8` (from VideoToolbox) avoids CPU channel swizzling.
     pub format: PixelFormat,
     /// Tightly packed 32-bit pixel data (`width * height * 4` bytes).
-    pub rgba: Arc<[u8]>,
+    pub rgba: Arc<Vec<u8>>,
 }
 
 /// Interactive human input events forwarded from a focused/takeover tile.
@@ -172,11 +172,13 @@ pub enum InputEvent {
 
 /// Converts a decoded [`VideoFrame`] into a GPUI [`RenderImage`] (BGRA pixel order).
 ///
-/// When `frame.format == PixelFormat::Bgra8` (Apple VideoToolbox output), wraps the bytes directly
-/// with zero per-pixel channel swizzling. Returns `None` if dimensions are zero or
+/// When `frame.format == PixelFormat::Bgra8` (Apple VideoToolbox output), uses
+/// `Arc::unwrap_or_clone` to take ownership of the pixel buffer with zero copies whenever the
+/// latest-frame `watch` channel has already advanced to a newer frame (avoiding copies under
+/// 60 FPS load) and zero per-pixel channel swizzling. Returns `None` if dimensions are zero or
 /// `frame.rgba.len() != width * height * 4`.
 #[must_use]
-pub fn rgba_frame_to_render_image(frame: &VideoFrame) -> Option<Arc<RenderImage>> {
+pub fn rgba_frame_to_render_image(frame: VideoFrame) -> Option<Arc<RenderImage>> {
     if frame.width == 0 || frame.height == 0 {
         return None;
     }
@@ -189,7 +191,7 @@ pub fn rgba_frame_to_render_image(frame: &VideoFrame) -> Option<Arc<RenderImage>
     }
 
     let bgra = match frame.format {
-        PixelFormat::Bgra8 => frame.rgba.to_vec(),
+        PixelFormat::Bgra8 => Arc::unwrap_or_clone(frame.rgba),
         PixelFormat::Rgba8 => {
             let mut out = Vec::with_capacity(expected_len);
             let (chunks, _) = frame.rgba.as_chunks::<4>();

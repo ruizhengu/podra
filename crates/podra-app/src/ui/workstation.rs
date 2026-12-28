@@ -10,8 +10,8 @@ use gpui::{
     PathPromptOptions, Pixels, Point, RenderImage, SharedString, Window, div, prelude::*, px,
 };
 use podra_core::{
-    AgentIdentity, BootstrapProgress, DeviceId, DeviceOp, DeviceSpec, DeviceState, EulaConsent,
-    FleetControl, SdkBootstrap, SdkSpec, SnapshotOp, Target,
+    AgentIdentity, BootstrapProgress, DeviceId, DeviceOp, DeviceOpResult, DeviceSpec, DeviceState,
+    EulaConsent, FleetControl, SdkBootstrap, SdkSpec, SnapshotOp, Target,
 };
 
 use crate::agent::{
@@ -67,6 +67,40 @@ pub(super) enum SdkSetupState {
     Failed { message: String },
 }
 
+#[derive(Debug, Default)]
+pub(super) struct DeviceLogcatState {
+    pub entries: Vec<String>,
+    pub loading: bool,
+    generation: u64,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct LogcatDrawerState {
+    pub open_device: Option<DeviceId>,
+    pub per_device: HashMap<DeviceId, DeviceLogcatState>,
+}
+
+impl LogcatDrawerState {
+    fn bump_generation(&mut self, device_id: &DeviceId) -> u64 {
+        let state = self.per_device.entry(device_id.clone()).or_default();
+        state.generation = state.generation.wrapping_add(1);
+        state.generation
+    }
+
+    fn is_current_generation(&self, device_id: &DeviceId, generation: u64) -> bool {
+        self.per_device
+            .get(device_id)
+            .is_some_and(|s| s.generation == generation)
+    }
+
+    fn remove_device(&mut self, device_id: &DeviceId) {
+        if self.open_device.as_ref() == Some(device_id) {
+            self.open_device = None;
+        }
+        self.per_device.remove(device_id);
+    }
+}
+
 struct ActiveDrag {
     device_id: DeviceId,
     x_norm: f32,
@@ -96,6 +130,8 @@ pub struct PodraWorkstation {
     pub(super) device_focus: FocusHandle,
     pub(super) sdk_state: SdkSetupState,
     dark_mode_state: HashMap<DeviceId, bool>,
+    pub(super) gps_popover_device: Option<DeviceId>,
+    pub(super) logcat: LogcatDrawerState,
     pub(super) add_agent_open: bool,
     pub(super) add_agent_tab: AddAgentTab,
     pub(super) selected_runtime: AgentRuntimeKind,
@@ -149,6 +185,8 @@ impl PodraWorkstation {
             device_focus: cx.focus_handle(),
             sdk_state: SdkSetupState::Ready,
             dark_mode_state: HashMap::new(),
+            gps_popover_device: None,
+            logcat: LogcatDrawerState::default(),
             add_agent_open: false,
             add_agent_tab: AddAgentTab::NewSession,
             selected_runtime: AgentRuntimeKind::GeminiCli,
@@ -222,6 +260,10 @@ impl PodraWorkstation {
             }
             self.screen_bounds.borrow_mut().remove(&dev_id);
             self.dark_mode_state.remove(&dev_id);
+            if self.gps_popover_device.as_ref() == Some(&dev_id) {
+                self.gps_popover_device = None;
+            }
+            self.logcat.remove_device(&dev_id);
         }
 
         // Attach streams for newly visible wall devices and update quality tiers on takeover.
@@ -314,7 +356,7 @@ impl PodraWorkstation {
                             let native_width = frame.native_width;
                             let native_height = frame.native_height;
                             let converted = bridge_rt
-                                .spawn_blocking(move || rgba_frame_to_render_image(&frame))
+                                .spawn_blocking(move || rgba_frame_to_render_image(frame))
                                 .await
                                 .ok()
                                 .flatten();
@@ -960,6 +1002,115 @@ impl PodraWorkstation {
                 .await?;
             Ok(())
         });
+    }
+
+    pub(super) fn on_toggle_gps_popover(&mut self, device_id: DeviceId, cx: &mut Context<Self>) {
+        if self.gps_popover_device.as_ref() == Some(&device_id) {
+            self.gps_popover_device = None;
+        } else {
+            self.gps_popover_device = Some(device_id);
+            self.logcat.open_device = None;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn on_set_gps_preset(
+        &mut self,
+        device_id: DeviceId,
+        label: &'static str,
+        lat: f64,
+        lon: f64,
+        cx: &mut Context<Self>,
+    ) {
+        self.gps_popover_device = None;
+        let banner = Some(format!("GPS set to {label} ({lat:.4}, {lon:.4})"));
+        self.run_fleet_action(cx, banner, move |fleet| async move {
+            fleet
+                .exec(
+                    Target::Human(device_id),
+                    DeviceOp::SetEnv {
+                        dark_mode: None,
+                        font_scale: None,
+                        locale: None,
+                        gps: Some((lat, lon)),
+                        network: None,
+                        permissions: Vec::new(),
+                    },
+                )
+                .await?;
+            Ok(())
+        });
+    }
+
+    pub(super) fn on_toggle_logcat_drawer(&mut self, device_id: DeviceId, cx: &mut Context<Self>) {
+        if self.logcat.open_device.as_ref() == Some(&device_id) {
+            self.logcat.open_device = None;
+            cx.notify();
+        } else {
+            self.logcat.open_device = Some(device_id.clone());
+            self.gps_popover_device = None;
+            self.on_refresh_logcat(device_id, cx);
+        }
+    }
+
+    pub(super) fn on_refresh_logcat(&mut self, device_id: DeviceId, cx: &mut Context<Self>) {
+        let generation = self.logcat.bump_generation(&device_id);
+        self.logcat
+            .per_device
+            .entry(device_id.clone())
+            .or_default()
+            .loading = true;
+        cx.notify();
+
+        let fleet = Arc::clone(&self.fleet);
+        let rt = self.rt.clone();
+        let dev_id = device_id.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move {
+                    fleet
+                        .exec(
+                            Target::Human(dev_id),
+                            DeviceOp::LogsErrors {
+                                since_ms: None,
+                                package: None,
+                            },
+                        )
+                        .await
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if !view.logcat.is_current_generation(&device_id, generation) {
+                    return;
+                }
+                let state = view.logcat.per_device.entry(device_id).or_default();
+                state.loading = false;
+                match res {
+                    Ok(Ok(DeviceOpResult::Logs { entries })) => {
+                        state.entries = entries;
+                    }
+                    Ok(Ok(_)) => {
+                        state.entries.clear();
+                    }
+                    Ok(Err(err)) => {
+                        view.store.status_banner = Some(err.to_string());
+                    }
+                    Err(join_err) => {
+                        view.store.status_banner = Some(format!("logcat task failed: {join_err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn on_clear_logcat(&mut self, device_id: DeviceId, cx: &mut Context<Self>) {
+        self.logcat.bump_generation(&device_id);
+        let state = self.logcat.per_device.entry(device_id).or_default();
+        state.loading = false;
+        state.entries.clear();
+        cx.notify();
     }
 
     pub(super) fn on_bind_usb(&mut self, device_id: DeviceId, cx: &mut Context<Self>) {

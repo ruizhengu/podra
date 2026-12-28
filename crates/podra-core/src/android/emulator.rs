@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::android::adb::{
     AdbDeviceState, classify_adb_error, exec_adb_op, parse_adb_devices_l, parse_snapshot_list,
-    recover_adb_device, run_adb,
+    recover_adb_device, resolve_adb_binary, resolve_emulator_binary, resolve_sdk_root, run_adb,
+    run_adb_discover,
 };
 use crate::android::runner::{CommandRunner, CommandSpec, SystemCommandRunner};
 use crate::backend::{
@@ -253,13 +254,22 @@ impl AndroidEmulatorAdapter {
 #[async_trait]
 impl DeviceBackend for AndroidEmulatorAdapter {
     async fn discover(&self) -> Result<Vec<DiscoveredDevice>, PodraError> {
-        let out = run_adb(
-            self.runner.as_ref(),
-            &self.config.adb_bin,
-            None,
-            &["devices", "-l"],
-        )
-        .await?;
+        let adb_bin = resolve_adb_binary(&self.config.adb_bin);
+        let Some(out) = run_adb_discover(self.runner.as_ref(), &adb_bin).await? else {
+            // Preserve recorded instance IDs and fail discovery if we previously observed live
+            // emulators so a transient missing-ADB tick never detaches active devices or drops
+            // stale-handle protection. On clean first run (no previously discovered emulators),
+            // return empty so `list_devices()` / `podra ps` succeeds before SDK install.
+            if !crate::lock_unpoisoned(&self.discovered_instances).is_empty() {
+                return Err(PodraError::Backend {
+                    message: format!(
+                        "adb binary `{}` temporarily unavailable; preserving previously discovered emulators",
+                        adb_bin.display()
+                    ),
+                });
+            }
+            return Ok(Vec::new());
+        };
         if !out.success() {
             return Err(PodraError::Backend {
                 message: format!("adb devices -l failed: {}", out.stderr_str().trim()),
@@ -331,7 +341,10 @@ impl DeviceBackend for AndroidEmulatorAdapter {
             ),
         })?;
 
-        let mut cmd = CommandSpec::new(&self.config.emulator_bin)
+        let emulator_bin = resolve_emulator_binary(&self.config.emulator_bin);
+        let sdk_root = resolve_sdk_root(self.config.sdk_root.as_deref());
+
+        let mut cmd = CommandSpec::new(&emulator_bin)
             .arg("-avd")
             .arg(&avd_name)
             .arg("-read-only")
@@ -348,7 +361,7 @@ impl DeviceBackend for AndroidEmulatorAdapter {
                 self.config.avd_home.to_string_lossy().into_owned(),
             );
 
-        if let Some(ref sdk_root) = self.config.sdk_root {
+        if let Some(ref sdk_root) = sdk_root {
             let sdk_str = sdk_root.to_string_lossy().into_owned();
             cmd = cmd
                 .env("ANDROID_SDK_ROOT", sdk_str.clone())
@@ -450,9 +463,10 @@ impl DeviceBackend for AndroidEmulatorAdapter {
         }
 
         // Fallback for externally started emulators discovered via ADB.
+        let adb_bin = resolve_adb_binary(&self.config.adb_bin);
         let out = run_adb(
             self.runner.as_ref(),
-            &self.config.adb_bin,
+            &adb_bin,
             Some(&handle.serial),
             &["emu", "kill"],
         )
@@ -473,11 +487,12 @@ impl DeviceBackend for AndroidEmulatorAdapter {
         op: SnapshotOp,
     ) -> Result<SnapshotInfo, PodraError> {
         self.verify_instance(handle)?;
+        let adb_bin = resolve_adb_binary(&self.config.adb_bin);
         match op {
             SnapshotOp::Save { name } => {
                 let out = run_adb(
                     self.runner.as_ref(),
-                    &self.config.adb_bin,
+                    &adb_bin,
                     Some(&handle.serial),
                     &["emu", "avd", "snapshot", "save", &name],
                 )
@@ -500,7 +515,7 @@ impl DeviceBackend for AndroidEmulatorAdapter {
             SnapshotOp::Restore { name } => {
                 let out = run_adb(
                     self.runner.as_ref(),
-                    &self.config.adb_bin,
+                    &adb_bin,
                     Some(&handle.serial),
                     &["emu", "avd", "snapshot", "load", &name],
                 )
@@ -527,7 +542,7 @@ impl DeviceBackend for AndroidEmulatorAdapter {
             SnapshotOp::List => {
                 let out = run_adb(
                     self.runner.as_ref(),
-                    &self.config.adb_bin,
+                    &adb_bin,
                     Some(&handle.serial),
                     &["emu", "avd", "snapshot", "list"],
                 )
@@ -552,7 +567,8 @@ impl DeviceBackend for AndroidEmulatorAdapter {
         op: DeviceOp,
     ) -> Result<DeviceOpResult, PodraError> {
         self.verify_instance(handle)?;
-        exec_adb_op(self.runner.as_ref(), &self.config.adb_bin, handle, op, true).await
+        let adb_bin = resolve_adb_binary(&self.config.adb_bin);
+        exec_adb_op(self.runner.as_ref(), &adb_bin, handle, op, true).await
     }
 
     async fn health_recover(&self, handle: &DeviceHandle) -> Result<HealthState, PodraError> {
@@ -567,15 +583,17 @@ impl DeviceBackend for AndroidEmulatorAdapter {
                 reason: format!("emulator process (PID {pid}) has exited"),
             });
         }
-        recover_adb_device(self.runner.as_ref(), &self.config.adb_bin, &handle.serial).await
+        let adb_bin = resolve_adb_binary(&self.config.adb_bin);
+        recover_adb_device(self.runner.as_ref(), &adb_bin, &handle.serial).await
     }
 }
 
 impl AndroidEmulatorAdapter {
     async fn list_snapshots_best_effort(&self, handle: &DeviceHandle) -> Vec<String> {
+        let adb_bin = resolve_adb_binary(&self.config.adb_bin);
         let Ok(out) = run_adb(
             self.runner.as_ref(),
-            &self.config.adb_bin,
+            &adb_bin,
             Some(&handle.serial),
             &["emu", "avd", "snapshot", "list"],
         )

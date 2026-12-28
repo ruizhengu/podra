@@ -19,7 +19,7 @@ use crate::daemon::protocol::{
     RequestEnvelope, encode_frame, read_frame, write_encoded_frame, write_frame,
 };
 use crate::daemon::trust::{
-    current_euid, require_owner, validate_socket_parent_dir, verify_peer_credentials,
+    PeerCredError, check_peer_credentials, current_euid, require_owner, validate_socket_parent_dir,
 };
 use crate::daemon::{SOCKET_DIR_MODE, SOCKET_FILE_MODE};
 use crate::error::PodraError;
@@ -690,9 +690,22 @@ impl DaemonServer {
                                 drop(stream);
                                 continue;
                             };
-                            if let Err(err) = verify_peer_credentials(&stream, expected_uid) {
-                                tracing::warn!(error = %err, "rejected unauthorized daemon peer connection");
-                                continue;
+                            match check_peer_credentials(&stream, expected_uid) {
+                                Ok(()) => {}
+                                Err(PeerCredError::Disconnected(err)) => {
+                                    tracing::debug!(
+                                        error = %err,
+                                        "daemon peer closed connection before credential check"
+                                    );
+                                    continue;
+                                }
+                                Err(PeerCredError::Rejected(err)) => {
+                                    tracing::warn!(
+                                        error = %err,
+                                        "rejected unauthorized daemon peer connection"
+                                    );
+                                    continue;
+                                }
                             }
                             let ctx = Arc::clone(&ctx);
                             let conn_shutdown = shutdown.clone();

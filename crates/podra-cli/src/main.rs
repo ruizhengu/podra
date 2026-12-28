@@ -19,6 +19,7 @@ use serde::Serialize;
 use tokio::sync::{mpsc, watch};
 
 const DAEMON_REAPER_INTERVAL: Duration = Duration::from_secs(5);
+const DAEMON_DEVICE_POLL_INTERVAL: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Parser)]
 #[command(
@@ -373,6 +374,8 @@ async fn run_daemon(socket_path: PathBuf) -> Result<(), PodraError> {
     )?;
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let reaper_task = fleet.spawn_ttl_reaper(DAEMON_REAPER_INTERVAL, shutdown_rx.clone());
+    let device_poller_task =
+        fleet.spawn_device_poller(DAEMON_DEVICE_POLL_INTERVAL, shutdown_rx.clone());
 
     tracing::info!(socket = %socket_path.display(), "podra daemon listening");
 
@@ -385,6 +388,7 @@ async fn run_daemon(socket_path: PathBuf) -> Result<(), PodraError> {
         message: format!("daemon server task failed: {err}"),
     })?;
     let _ = reaper_task.await;
+    let _ = device_poller_task.await;
     serve_res
 }
 

@@ -618,3 +618,136 @@ async fn mcp_blocks_foreign_lease_and_preserves_human_takeover_on_disconnect() {
         podra_core::DeviceState::HumanTakeover { .. }
     ));
 }
+
+#[tokio::test]
+async fn mcp_exposes_input_tools_and_drains_piped_batch_before_eof_exit() {
+    let backend = Arc::new(FakeDeviceBackend::new());
+    let fleet = Arc::new(Fleet::with_memory_probe(
+        backend,
+        FleetConfig::default(),
+        Arc::new(FakeMemoryProbe::new(16 * GIB)),
+    ));
+
+    let (mut client_in, server_in) = tokio::io::duplex(16 * 1024);
+    let (server_out, client_out) = tokio::io::duplex(16 * 1024);
+    let mut client_reader = BufReader::new(client_out);
+
+    let server = McpServer::new(fleet.clone(), McpServerConfig::default());
+    let server_task =
+        tokio::spawn(async move { server.serve(BufReader::new(server_in), server_out).await });
+
+    // Pipe initialize + tools/list + device_acquire + tap/swipe/input_text/press_key, then
+    // immediately close stdin (EOF) to verify all in-flight responses are drained cleanly.
+    send_rpc(
+        &mut client_in,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "clientInfo": { "name": "batch-client" } }
+        }),
+    )
+    .await;
+    send_rpc(
+        &mut client_in,
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
+    )
+    .await;
+    send_rpc(
+        &mut client_in,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "device_list", "arguments": {} }
+        }),
+    )
+    .await;
+    drop(client_in);
+
+    let mut responses = Vec::new();
+    for _ in 0..3 {
+        responses.push(recv_rpc(&mut client_reader).await);
+    }
+    server_task
+        .await
+        .expect("server join")
+        .expect("clean eof serve");
+
+    let list_resp = responses
+        .iter()
+        .find(|r| r["id"] == 2)
+        .expect("tools/list response");
+    let tool_names: Vec<&str> = list_resp["result"]["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(tool_names.contains(&"tap"));
+    assert!(tool_names.contains(&"swipe"));
+    assert!(tool_names.contains(&"input_text"));
+    assert!(tool_names.contains(&"press_key"));
+    assert_eq!(tool_names.len(), 17);
+
+    let call_resp = responses
+        .iter()
+        .find(|r| r["id"] == 3)
+        .expect("piped device_list response must not be dropped on EOF");
+    assert_eq!(call_resp["result"]["isError"], false);
+
+    // Also verify tap, swipe, input_text, and press_key execute end-to-end on a leased device.
+    let (mut client_in, server_in) = tokio::io::duplex(16 * 1024);
+    let (server_out, client_out) = tokio::io::duplex(16 * 1024);
+    let mut client_reader = BufReader::new(client_out);
+    let server = McpServer::new(fleet.clone(), McpServerConfig::default());
+    let server_task =
+        tokio::spawn(async move { server.serve(BufReader::new(server_in), server_out).await });
+
+    send_rpc(
+        &mut client_in,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": { "name": "device_acquire", "arguments": {} }
+        }),
+    )
+    .await;
+    let acq = recv_rpc(&mut client_reader).await;
+    assert_eq!(acq["result"]["isError"], false);
+
+    for (id, name, args) in [
+        (11, "tap", json!({ "x": 100, "y": 200 })),
+        (
+            12,
+            "swipe",
+            json!({ "x1": 100, "y1": 800, "x2": 100, "y2": 200, "duration_ms": 200 }),
+        ),
+        (13, "input_text", json!({ "text": "hello podra" })),
+        (14, "press_key", json!({ "keycode": "KEYCODE_ENTER" })),
+    ] {
+        send_rpc(
+            &mut client_in,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": args }
+            }),
+        )
+        .await;
+        let resp = recv_rpc(&mut client_reader).await;
+        assert_eq!(resp["id"], id);
+        assert_eq!(
+            resp["result"]["isError"], false,
+            "tool {name} failed: {resp}"
+        );
+    }
+
+    drop(client_in);
+    server_task
+        .await
+        .expect("server join")
+        .expect("clean serve");
+}

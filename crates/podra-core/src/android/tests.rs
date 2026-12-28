@@ -27,7 +27,7 @@ const GIB: u64 = 1024 * 1024 * 1024;
 struct MockRunnerState {
     recorded_runs: Vec<CommandSpec>,
     recorded_spawns: Vec<CommandSpec>,
-    responses: VecDeque<Result<CommandOutput, PodraError>>,
+    responses: VecDeque<Result<Option<CommandOutput>, PodraError>>,
     next_pid: u32,
     alive_pids: HashSet<u32>,
     ignore_sigterm_pids: HashSet<u32>,
@@ -55,11 +55,11 @@ impl MockCommandRunner {
             .lock()
             .expect("mock lock")
             .responses
-            .push_back(Ok(CommandOutput {
+            .push_back(Ok(Some(CommandOutput {
                 status_code: 0,
                 stdout: stdout.into(),
                 stderr: Vec::new(),
-            }));
+            })));
     }
 
     fn push_err(&self, code: i32, stdout: impl Into<Vec<u8>>, stderr: impl Into<Vec<u8>>) {
@@ -67,11 +67,19 @@ impl MockCommandRunner {
             .lock()
             .expect("mock lock")
             .responses
-            .push_back(Ok(CommandOutput {
+            .push_back(Ok(Some(CommandOutput {
                 status_code: code,
                 stdout: stdout.into(),
                 stderr: stderr.into(),
-            }));
+            })));
+    }
+
+    fn push_not_found(&self) {
+        self.state
+            .lock()
+            .expect("mock lock")
+            .responses
+            .push_back(Ok(None));
     }
 
     fn mark_alive(&self, pid: u32, ignore_sigterm: bool) {
@@ -110,14 +118,23 @@ impl MockCommandRunner {
 #[async_trait]
 impl CommandRunner for MockCommandRunner {
     async fn run(&self, spec: CommandSpec) -> Result<CommandOutput, PodraError> {
+        let program = spec.program.clone();
+        self.run_optional(spec)
+            .await?
+            .ok_or_else(|| PodraError::Backend {
+                message: format!("mock binary not found: {}", program.display()),
+            })
+    }
+
+    async fn run_optional(&self, spec: CommandSpec) -> Result<Option<CommandOutput>, PodraError> {
         let mut st = self.state.lock().expect("mock lock");
         st.recorded_runs.push(spec);
         st.responses.pop_front().unwrap_or_else(|| {
-            Ok(CommandOutput {
+            Ok(Some(CommandOutput {
                 status_code: 0,
                 stdout: Vec::new(),
                 stderr: Vec::new(),
-            })
+            }))
         })
     }
 
@@ -841,4 +858,333 @@ async fn usb_and_emulator_adapters_reject_stale_instance_id_and_quote_shell_args
             device_id: first_emu.handle.id.clone(),
         }
     );
+}
+
+#[tokio::test]
+async fn discover_returns_empty_when_adb_binary_is_missing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let emu_runner = Arc::new(MockCommandRunner::new());
+    emu_runner.push_not_found();
+    let emu = AndroidEmulatorAdapter::with_runner(test_emulator_config(&dir), emu_runner);
+    assert!(
+        emu.discover()
+            .await
+            .expect("missing adb must return empty emulator list")
+            .is_empty()
+    );
+
+    let usb_runner = Arc::new(MockCommandRunner::new());
+    usb_runner.push_not_found();
+    let usb = AndroidUsbAdapter::with_runner(
+        AndroidUsbConfig {
+            adb_bin: PathBuf::from("/nonexistent/sdk/platform-tools/adb"),
+        },
+        usb_runner,
+    );
+    assert!(
+        usb.discover()
+            .await
+            .expect("missing adb must return empty USB list")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn adb_input_ops_validate_and_escape_arguments() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let runner = Arc::new(MockCommandRunner::new());
+    runner.push_ok(""); // tap
+    runner.push_ok(""); // swipe
+    runner.push_ok(""); // input_text
+    runner.push_ok(""); // press_key
+
+    let adapter = AndroidEmulatorAdapter::with_runner(test_emulator_config(&dir), runner.clone());
+    let handle = DeviceHandle {
+        id: DeviceId::new("emu-5554"),
+        instance_id: crate::backend::DeviceInstanceId::new("emu-inst-1"),
+        kind: DeviceKind::AndroidEmulator,
+        serial: "emulator-5554".to_owned(),
+        console_port: Some(5554),
+        grpc_port: Some(8554),
+    };
+
+    adapter
+        .exec(&handle, DeviceOp::Tap { x: 540, y: 1200 })
+        .await
+        .expect("tap");
+    adapter
+        .exec(
+            &handle,
+            DeviceOp::Swipe {
+                x1: 540,
+                y1: 1800,
+                x2: 540,
+                y2: 400,
+                duration_ms: Some(250),
+            },
+        )
+        .await
+        .expect("swipe");
+    adapter
+        .exec(
+            &handle,
+            DeviceOp::InputText {
+                text: "hello world;rm".to_owned(),
+            },
+        )
+        .await
+        .expect("input_text");
+    adapter
+        .exec(
+            &handle,
+            DeviceOp::PressKey {
+                keycode: "KEYCODE_HOME".to_owned(),
+            },
+        )
+        .await
+        .expect("press_key");
+
+    let runs = runner.recorded_runs();
+    assert_eq!(runs.len(), 4);
+    assert_eq!(
+        runs[0].args,
+        vec![
+            "-s",
+            "emulator-5554",
+            "shell",
+            "input",
+            "tap",
+            "540",
+            "1200"
+        ]
+    );
+    assert_eq!(
+        runs[1].args,
+        vec![
+            "-s",
+            "emulator-5554",
+            "shell",
+            "input",
+            "swipe",
+            "540",
+            "1800",
+            "540",
+            "400",
+            "250"
+        ]
+    );
+    assert_eq!(
+        runs[2].args,
+        vec![
+            "-s",
+            "emulator-5554",
+            "shell",
+            "input",
+            "text",
+            "'hello%sworld;rm'"
+        ]
+    );
+    assert_eq!(
+        runs[3].args,
+        vec![
+            "-s",
+            "emulator-5554",
+            "shell",
+            "input",
+            "keyevent",
+            "KEYCODE_HOME"
+        ]
+    );
+
+    // Reject zero-duration or >30s swipes and shell-injected keycodes before spawning adb.
+    assert!(matches!(
+        adapter
+            .exec(
+                &handle,
+                DeviceOp::Swipe {
+                    x1: 10,
+                    y1: 20,
+                    x2: 30,
+                    y2: 40,
+                    duration_ms: Some(0),
+                },
+            )
+            .await
+            .expect_err("zero swipe duration"),
+        PodraError::InvalidInput { .. }
+    ));
+    assert!(matches!(
+        adapter
+            .exec(
+                &handle,
+                DeviceOp::Swipe {
+                    x1: 10,
+                    y1: 20,
+                    x2: 30,
+                    y2: 40,
+                    duration_ms: Some(30_001),
+                },
+            )
+            .await
+            .expect_err("over-limit swipe duration"),
+        PodraError::InvalidInput { .. }
+    ));
+    assert!(matches!(
+        adapter
+            .exec(
+                &handle,
+                DeviceOp::PressKey {
+                    keycode: "KEYCODE_HOME; rm -rf /".to_owned(),
+                },
+            )
+            .await
+            .expect_err("injected keycode"),
+        PodraError::InvalidInput { .. }
+    ));
+
+    // Literal `%s` sequences must be split between `%` and `s` so Android does not turn them into spaces.
+    runner.push_ok("");
+    runner.push_ok("");
+    adapter
+        .exec(
+            &handle,
+            DeviceOp::InputText {
+                text: "a%sb".to_owned(),
+            },
+        )
+        .await
+        .expect("input_text with literal %s");
+    let runs = runner.recorded_runs();
+    assert_eq!(runs.len(), 6);
+    assert_eq!(
+        runs[4].args,
+        vec!["-s", "emulator-5554", "shell", "input", "text", "'a%'"]
+    );
+    assert_eq!(
+        runs[5].args,
+        vec!["-s", "emulator-5554", "shell", "input", "text", "sb"]
+    );
+}
+
+#[tokio::test]
+async fn transient_missing_adb_preserves_discovered_instances_and_rejects_stale_handles() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // 1. USB adapter discovers device A, replaces with B (new transport_id), then ADB disappears.
+    let usb_runner = Arc::new(MockCommandRunner::new());
+    usb_runner.push_ok("List of devices attached\nUSB001 device model:Pixel_8 transport_id:1\n");
+    usb_runner.push_ok("34\n");
+    usb_runner.push_ok("List of devices attached\nUSB001 device model:Pixel_8 transport_id:2\n");
+    usb_runner.push_ok("34\n");
+    usb_runner.push_not_found();
+
+    let usb = AndroidUsbAdapter::with_runner(
+        AndroidUsbConfig {
+            adb_bin: PathBuf::from("/nonexistent/sdk/platform-tools/adb"),
+        },
+        usb_runner,
+    );
+    let first = usb.discover().await.expect("first usb discover");
+    assert_eq!(first.len(), 1);
+    let stale_handle = first[0].handle.clone();
+
+    let second = usb.discover().await.expect("second usb discover");
+    assert_eq!(second.len(), 1);
+    assert_ne!(stale_handle.instance_id, second[0].handle.instance_id);
+
+    // Missing ADB after prior discovery must error (so Fleet doesn't detach live devices)
+    // AND keep the recorded instance ID so stale_handle is still rejected.
+    assert!(usb.discover().await.is_err());
+    let err = usb
+        .exec(&stale_handle, DeviceOp::Screenshot)
+        .await
+        .expect_err("stale USB handle must remain rejected after missing-ADB tick");
+    assert_eq!(
+        err,
+        PodraError::DeviceNotFound {
+            device_id: stale_handle.id.clone(),
+        }
+    );
+
+    // 2. Same guarantee for AndroidEmulatorAdapter.
+    let emu_runner = Arc::new(MockCommandRunner::new());
+    emu_runner.push_ok(
+        "List of devices attached\nemulator-5554 device model:sdk_gphone transport_id:1\n",
+    );
+    emu_runner.push_ok(
+        "List of devices attached\nemulator-5554 device model:sdk_gphone transport_id:2\n",
+    );
+    emu_runner.push_not_found();
+
+    let emu = AndroidEmulatorAdapter::with_runner(test_emulator_config(&dir), emu_runner);
+    let first_emu = emu.discover().await.expect("first emu discover");
+    let stale_emu_handle = first_emu[0].handle.clone();
+    let _second_emu = emu.discover().await.expect("second emu discover");
+    assert!(emu.discover().await.is_err());
+    let emu_err = emu
+        .exec(&stale_emu_handle, DeviceOp::Screenshot)
+        .await
+        .expect_err("stale emulator handle must remain rejected after missing-ADB tick");
+    assert_eq!(
+        emu_err,
+        PodraError::DeviceNotFound {
+            device_id: stale_emu_handle.id.clone(),
+        }
+    );
+}
+
+#[tokio::test]
+async fn device_poller_exits_promptly_on_shutdown_during_stalled_discovery() {
+    struct HangingDiscoverBackend;
+
+    #[async_trait]
+    impl DeviceBackend for HangingDiscoverBackend {
+        async fn discover(&self) -> Result<Vec<crate::backend::DiscoveredDevice>, PodraError> {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            Ok(Vec::new())
+        }
+        async fn spawn_clone(
+            &self,
+            _spec: CloneSpec,
+        ) -> Result<crate::backend::SpawnedDevice, PodraError> {
+            unreachable!()
+        }
+        async fn terminate(&self, _handle: &DeviceHandle) -> Result<(), PodraError> {
+            unreachable!()
+        }
+        async fn snapshot(
+            &self,
+            _handle: &DeviceHandle,
+            _op: SnapshotOp,
+        ) -> Result<crate::types::SnapshotInfo, PodraError> {
+            unreachable!()
+        }
+        async fn exec(
+            &self,
+            _handle: &DeviceHandle,
+            _op: DeviceOp,
+        ) -> Result<DeviceOpResult, PodraError> {
+            unreachable!()
+        }
+        async fn health_recover(&self, _handle: &DeviceHandle) -> Result<HealthState, PodraError> {
+            unreachable!()
+        }
+    }
+
+    let fleet = Arc::new(Fleet::with_memory_probe(
+        Arc::new(HangingDiscoverBackend),
+        FleetConfig::default(),
+        Arc::new(FakeMemoryProbe::new(16 * GIB)),
+    ));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let poller = fleet.spawn_device_poller(Duration::from_millis(20), shutdown_rx);
+
+    // Wait until the poller enters the 60s stalled `discover()` call, then signal shutdown.
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let _ = shutdown_tx.send(true);
+
+    tokio::time::timeout(Duration::from_millis(500), poller)
+        .await
+        .expect("device poller must abort stalled discovery promptly on shutdown")
+        .expect("poller join");
 }

@@ -42,6 +42,47 @@ pub(super) fn require_owner(
     })
 }
 
+/// Outcome of inspecting a connecting peer's kernel credentials on the daemon accept path.
+pub(super) enum PeerCredError {
+    /// The client closed the socket before the kernel could report peer credentials (e.g., a
+    /// `DaemonClient::connect_or_spawn` liveness probe).
+    Disconnected(std::io::Error),
+    /// The peer's credentials could not be verified or belonged to a different local user.
+    Rejected(PodraError),
+}
+
+/// Checks peer credentials on an accepted Unix socket, separating immediate probe disconnects
+/// (`ENOTCONN` / `ECONNRESET` / `EPIPE`) from actual authorization failures.
+pub(super) fn check_peer_credentials(
+    stream: &UnixStream,
+    expected_uid: u32,
+) -> Result<(), PeerCredError> {
+    let cred = stream.peer_cred().map_err(|err| {
+        if matches!(
+            err.kind(),
+            std::io::ErrorKind::NotConnected
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::BrokenPipe
+        ) {
+            PeerCredError::Disconnected(err)
+        } else {
+            PeerCredError::Rejected(PodraError::Transport {
+                message: format!("failed to inspect peer credentials: {err}"),
+            })
+        }
+    })?;
+    if cred.uid() != expected_uid {
+        return Err(PeerCredError::Rejected(PodraError::Transport {
+            message: format!(
+                "unauthorized peer uid {} (expected {})",
+                cred.uid(),
+                expected_uid
+            ),
+        }));
+    }
+    Ok(())
+}
+
 /// Ensures the process on the other end of `stream` runs as `expected_uid`. The kernel reports
 /// the peer's credentials, so a client uses this to confirm it reached a daemon of its own user
 /// and a daemon uses it to turn away every other user before reading a request.
@@ -49,19 +90,12 @@ pub(super) fn verify_peer_credentials(
     stream: &UnixStream,
     expected_uid: u32,
 ) -> Result<(), PodraError> {
-    let cred = stream.peer_cred().map_err(|err| PodraError::Transport {
-        message: format!("failed to inspect peer credentials: {err}"),
-    })?;
-    if cred.uid() != expected_uid {
-        return Err(PodraError::Transport {
-            message: format!(
-                "unauthorized peer uid {} (expected {})",
-                cred.uid(),
-                expected_uid
-            ),
-        });
-    }
-    Ok(())
+    check_peer_credentials(stream, expected_uid).map_err(|err| match err {
+        PeerCredError::Disconnected(io_err) => PodraError::Transport {
+            message: format!("failed to inspect peer credentials: {io_err}"),
+        },
+        PeerCredError::Rejected(podra_err) => podra_err,
+    })
 }
 
 /// Ensures the socket file at `path` is one that only `expected_uid` could have created: a
