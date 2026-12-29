@@ -235,7 +235,10 @@ async fn cli_daemon_command_binds_socket_serves_and_shuts_down_on_sigterm() {
         .await
         .expect("join wait")
         .expect("wait on daemon child");
-    assert!(status.success(), "daemon should exit cleanly on SIGTERM");
+    assert!(
+        status.success(),
+        "daemon should exit cleanly on SIGTERM, got {status}"
+    );
     assert!(
         !socket_path.exists(),
         "daemon must remove its Unix socket on graceful SIGTERM shutdown"

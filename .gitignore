@@ -21,3 +21,6 @@
 *.sock
 *.qcow2
 *.qcow2.lock
+
+# Local Stitch design workspace
+.stitch/

@@ -2582,3 +2582,40 @@ async fn daemon_auth_restricts_idle_device_controls_to_human_role() {
 
     handle.shutdown().await.expect("shutdown");
 }
+
+#[test]
+fn compensation_action_requires_receipt_ack() {
+    let lease_resp = DaemonResponse::Ok {
+        payload: DaemonResult::Lease(Lease {
+            id: LeaseId::new("lease-1"),
+            device_id: DeviceId::new("emu-1"),
+            serial: "emulator-5554".to_owned(),
+            kind: DeviceKind::AndroidEmulator,
+            agent: AgentIdentity::new("agent-a"),
+            ephemeral: true,
+            acquired_at_ms: 1,
+            expires_at_ms: 2,
+        }),
+    };
+    let takeover_resp = DaemonResponse::Ok {
+        payload: DaemonResult::Takeover(TakeoverTicket {
+            device_id: DeviceId::new("emu-1"),
+            paused_lease_id: LeaseId::new("lease-1"),
+            agent: AgentIdentity::new("agent-a"),
+            since_ms: 10,
+            takeover_id: 7,
+        }),
+    };
+
+    assert!(ServerContext::compensation_action(false, &lease_resp).is_none());
+    assert!(ServerContext::compensation_action(false, &takeover_resp).is_none());
+    assert!(matches!(
+        ServerContext::compensation_action(true, &lease_resp),
+        Some(PendingCompensation::ReleaseLease(id)) if id == LeaseId::new("lease-1")
+    ));
+    assert!(matches!(
+        ServerContext::compensation_action(true, &takeover_resp),
+        Some(PendingCompensation::ResumeTakeover { device_id, takeover_id: 7 })
+            if device_id == DeviceId::new("emu-1")
+    ));
+}
